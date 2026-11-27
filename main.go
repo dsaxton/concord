@@ -7,11 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 
 	"github.com/dsaxton/concord/internal/index"
@@ -96,6 +98,9 @@ so far and removing nothing.
 		return func(fs *flag.FlagSet, db string) error {
 			if fs.NArg() == 0 {
 				return usageError("no paths given")
+			}
+			if *maxMB < 0 || *maxMB > math.MaxInt64>>20 {
+				return usageError("-max-size must be between 0 and " + strconv.FormatInt(math.MaxInt64>>20, 10))
 			}
 			ix, err := index.Open(db)
 			if err != nil {
@@ -265,7 +270,8 @@ A document inside a container is shown as container!/path/inside, and nested
 containers are followed (an attachment in an email in a zip). An archive's own
 text is the list of its file names, so files that cannot be read are still found
 by name. Hidden files and __MACOSX folders in archives are ignored. Limits per
-file: 5 levels of nesting, 10,000 members, 64 MiB per member, 1 GiB in total.
+file: 5 levels of nesting, 10,000 members, 64 MiB per member, 1 GiB in total,
+100,000 entries listed, 4 GiB decompressed from one gzip or bzip2 stream.
 
 File types are identified by content first, so misnamed files and files without
 an extension are handled. The extension decides only when the content does not,

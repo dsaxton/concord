@@ -51,9 +51,14 @@ func htmlText(r io.Reader, sb *strings.Builder) error {
 			}
 			return z.Err()
 		case html.StartTagToken:
+			// Void and unclosed block tags (<br>, <p>one<p>two) never get an end
+			// tag, so the separator is written at the start as well.
 			name, _ := z.TagName()
 			if htmlHidden[string(name)] {
 				hidden++
+			}
+			if htmlBlocks[string(name)] {
+				sb.WriteByte('\n')
 			}
 		case html.SelfClosingTagToken:
 			if name, _ := z.TagName(); htmlBlocks[string(name)] {
@@ -116,12 +121,25 @@ func zipText(in *input, match *regexp.Regexp, each func(io.Reader, *strings.Buil
 	defer done()
 	var sb strings.Builder
 	for _, f := range entries(zr, match) {
+		if sb.Len() >= maxText {
+			break
+		}
 		if err := withEntry(f, func(r io.Reader) error { return each(r, &sb) }); err != nil {
 			return "", fmt.Errorf("%s: %w", f.Name, err)
 		}
 		sb.WriteByte('\n')
 	}
-	return sb.String(), nil
+	return capped(&sb), nil
+}
+
+// capped returns the text in sb, cut to maxText bytes at a UTF-8 boundary. Each zip
+// entry is read within maxText, so this bounds the text of the whole document.
+func capped(sb *strings.Builder) string {
+	s := sb.String()
+	if len(s) > maxText {
+		s = string(trimPartialRune([]byte(s[:maxText])))
+	}
+	return s
 }
 
 func entries(zr *zip.Reader, match *regexp.Regexp) []*zip.File {
@@ -206,12 +224,15 @@ func xlsx(in *input) (string, error) {
 	}
 	var sb strings.Builder
 	for _, f := range entries(zr, xlsxSheets) {
+		if sb.Len() >= maxText {
+			break
+		}
 		if err := withEntry(f, func(r io.Reader) error { return sheetText(r, shared, &sb) }); err != nil {
 			return "", fmt.Errorf("%s: %w", f.Name, err)
 		}
 		sb.WriteByte('\n')
 	}
-	return sb.String(), nil
+	return capped(&sb), nil
 }
 
 // sharedStrings reads the workbook's string table, which cells of type "s" index into.
@@ -304,6 +325,9 @@ func sheetText(r io.Reader, shared []string, sb *strings.Builder) error {
 				if s != "" {
 					sb.WriteString(s)
 					sb.WriteByte('\t')
+				}
+				if sb.Len() >= maxText { // cells repeating a long shared string
+					return nil
 				}
 			case "row":
 				sb.WriteByte('\n')

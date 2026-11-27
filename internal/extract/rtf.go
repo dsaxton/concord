@@ -28,9 +28,14 @@ type rtfGroup struct {
 	uc   int // characters to skip after a \u escape
 }
 
+// rtfMaxDepth bounds the group stack. Groups nested deeper share the state of the
+// deepest tracked group, so a run of '{' cannot grow memory with the input.
+const rtfMaxDepth = 1024
+
 func rtfText(b []byte) string {
 	var sb strings.Builder
 	stack := []rtfGroup{{uc: 1}}
+	excess := 0   // open groups nested beyond rtfMaxDepth
 	pending := 0  // fallback characters still to skip after a \u escape
 	var high rune // high surrogate from a \u escape, awaiting its low half
 	emit := func(r rune) {
@@ -46,10 +51,17 @@ func rtfText(b []byte) string {
 		top := &stack[len(stack)-1]
 		switch c := b[i]; c {
 		case '{':
-			stack = append(stack, *top)
+			if len(stack) < rtfMaxDepth {
+				stack = append(stack, *top)
+			} else {
+				excess++
+			}
 			i++
 		case '}':
-			if len(stack) > 1 {
+			switch {
+			case excess > 0:
+				excess--
+			case len(stack) > 1:
 				stack = stack[:len(stack)-1]
 			}
 			i++

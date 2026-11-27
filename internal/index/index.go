@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -50,7 +51,7 @@ func Open(path string) (*Index, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
 		return nil, err
 	}
@@ -60,6 +61,17 @@ func Open(path string) (*Index, error) {
 		return nil, fmt.Errorf("init %s: %w", path, err)
 	}
 	return &Index{db: db}, nil
+}
+
+// dsn is the driver data source name for the database at path: a file: URI, so that
+// a '?', '#' or '%' in the path is escaped rather than read as URI syntax.
+func dsn(path string) string {
+	p := filepath.ToSlash(path)
+	if filepath.VolumeName(path) != "" {
+		p = "/" + p // C:/x -> file:///C:/x
+	}
+	u := url.URL{Scheme: "file", Path: p}
+	return u.String() + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
 }
 
 func initSchema(db *sql.DB) error {

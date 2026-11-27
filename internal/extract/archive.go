@@ -20,12 +20,16 @@ const (
 	maxMembers = 10000   // members read
 	maxMember  = maxText // bytes in one member; larger members are listed but not read
 	maxTotal   = 1 << 30 // bytes read from all members together
+	maxEntries = 100000  // entries listed, including those skipped and not read
+	maxInflate = 4 << 30 // bytes decompressed from one stream, including skipped members
 )
 
 var (
 	errTooDeep = errors.New("archives nested too deeply; members not read")
 	errLimit   = fmt.Errorf("archive exceeds %d members or %d GiB; remaining members not read", maxMembers, maxTotal>>30)
 	errSkip    = errors.New("member too large")
+	errEntries = fmt.Errorf("archive lists more than %d entries; remaining entries not read", maxEntries)
+	errInflate = fmt.Errorf("decompressed content exceeds %d GiB; remaining content not read", maxInflate>>30)
 )
 
 // extraction collects the documents found in one file.
@@ -34,6 +38,7 @@ type extraction struct {
 	docs    []Doc
 	used    map[string]bool // member paths assigned so far
 	members int
+	entries int
 	bytes   int64
 }
 
@@ -124,6 +129,10 @@ func (x *extraction) archive(member string, depth int, next func() (*entry, erro
 		}
 		if err != nil {
 			x.docs[self].Err = err
+			return
+		}
+		if x.entries++; x.entries > maxEntries {
+			x.docs[self].Err = errEntries
 			return
 		}
 		e.name = strings.TrimPrefix(path.Clean("/"+e.name), "/") // "./a/../b" -> "b"
@@ -222,6 +231,9 @@ func (x *extraction) decompress(in *input, kind, member string, depth int) {
 	} else {
 		r = bzip2.NewReader(f)
 	}
+	// A tar stream inflates skipped members too, inside tar.Reader.Next, where neither
+	// the member limits nor the context check between entries apply.
+	r = &inflation{ctx: x.ctx, r: r}
 	br := bufio.NewReaderSize(r, 4096)
 	if head, _ := br.Peek(512); isTar(head) {
 		x.tar(br, member, depth+1)
@@ -236,6 +248,25 @@ func (x *extraction) decompress(in *input, kind, member string, depth int) {
 		return
 	}
 	x.extract(&input{name: uncompressedName(in.name), data: data}, member, depth+1)
+}
+
+// inflation reads a decompressed stream, failing once the context is done or more
+// than maxInflate bytes have come out of it.
+type inflation struct {
+	ctx context.Context
+	r   io.Reader
+	n   int64
+}
+
+func (d *inflation) Read(p []byte) (int, error) {
+	if err := d.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := d.r.Read(p)
+	if d.n += int64(n); d.n > maxInflate {
+		return n, errInflate
+	}
+	return n, err
 }
 
 // isTar reports whether head starts with a POSIX or GNU tar header.

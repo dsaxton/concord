@@ -87,7 +87,8 @@ An archive's own text is the list of its file names, so files inside that cannot
 (images, unknown types) are still found by name. Members are re-indexed whenever the
 archive changes and removed with it. Hidden files and `__MACOSX` folders inside archives
 are ignored. Limits per file guard against archive bombs: 5 levels of nesting, 10,000
-members, 64 MiB per member and 1 GiB in total.
+members, 64 MiB per member and 1 GiB in total, 100,000 entries listed, and 4 GiB
+decompressed from one gzip or bzip2 stream.
 
 File types are identified by content, so misnamed files and files without an extension
 (such as Maildir messages) are handled:

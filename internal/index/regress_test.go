@@ -121,3 +121,19 @@ func TestCancelDoesNotRecordFailures(t *testing.T) {
 		t.Errorf("interrupted file recorded: %+v", st)
 	}
 }
+
+func TestOpenPathWithURISyntax(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a?b#c%d.db")
+	ix, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	if _, err := os.Stat(p); err != nil {
+		t.Errorf("database not at %s: %v", p, err)
+	}
+	var mode string
+	if err := ix.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
+		t.Errorf("journal_mode = %q, %v; want wal", mode, err)
+	}
+}

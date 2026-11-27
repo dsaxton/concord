@@ -1,10 +1,16 @@
 package extract
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -119,4 +125,107 @@ func TestMailWithLongHeaderBlock(t *testing.T) {
 		t.Errorf("Detect = %q", got)
 	}
 	check(t, p, "quarterly budget report")
+}
+
+func TestHTMLVoidAndUnclosedBlockTags(t *testing.T) {
+	var sb strings.Builder
+	if err := htmlText(strings.NewReader("<body>alpha<br>beta<p>one<p>two<ul><li>x<li>y</ul></body>"), &sb); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Fields(sb.String()), []string{"alpha", "beta", "one", "two", "x", "y"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestZipTextCapped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("extracts over 64 MiB of text")
+	}
+	page := "<p>" + strings.Repeat("word ", 1<<20/5) + "</p>"
+	chapters := map[string]string{}
+	for i := range 80 {
+		chapters[fmt.Sprintf("ch%d.html", i)] = page
+	}
+	got, err := epub(fileInput(writeZip(t, "book.epub", chapters)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) > maxText || len(got) < maxText/2 {
+		t.Errorf("text is %d bytes, want at most %d", len(got), maxText)
+	}
+}
+
+func TestXLSXSharedStringRepeatCapped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("extracts over 64 MiB of text")
+	}
+	var sheet strings.Builder
+	sheet.WriteString(`<worksheet><sheetData><row>`)
+	for range 100 {
+		sheet.WriteString(`<c t="s"><v>0</v></c>`)
+	}
+	sheet.WriteString(`</row></sheetData></worksheet>`)
+	p := writeZip(t, "big.xlsx", map[string]string{
+		"xl/sharedStrings.xml":     `<sst><si><t>` + strings.Repeat("cell ", 1<<20/5) + `</t></si></sst>`,
+		"xl/worksheets/sheet1.xml": sheet.String(),
+	})
+	got, err := xlsx(fileInput(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) > maxText {
+		t.Errorf("text is %d bytes, want at most %d", len(got), maxText)
+	}
+}
+
+func TestRTFDeepNesting(t *testing.T) {
+	const n = 100000
+	doc := `{\rtf1 before ` + strings.Repeat("{", n) + "deep" + strings.Repeat("}", n) + ` {\fonttbl Arial;} after}`
+	if got, want := strings.Fields(rtfText([]byte(doc))), []string{"before", "deep", "after"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	open := []byte(strings.Repeat("{", 1<<22))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	rtfText(open)
+	runtime.ReadMemStats(&after)
+	if n := after.TotalAlloc - before.TotalAlloc; n > 16<<20 {
+		t.Errorf("4 MiB of '{' allocated %d MiB", n>>20)
+	}
+}
+
+func TestTarEntryLimit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a tar of over 100000 entries")
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	for i := range maxEntries + 1 {
+		if err := tw.WriteHeader(&tar.Header{Name: fmt.Sprintf(".junk%d", i), Mode: 0o644}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tw.Close()
+	zw.Close()
+	doc := Extract(context.Background(), write(t, "many.tar.gz", buf.String()))[0]
+	if !errors.Is(doc.Err, errEntries) {
+		t.Errorf("err = %v, want %v", doc.Err, errEntries)
+	}
+	if n := strings.Count(doc.Text, "\n") + 1; n > maxEntries {
+		t.Errorf("%d names listed, want at most %d", n, maxEntries)
+	}
+}
+
+func TestInflationLimits(t *testing.T) {
+	buf := make([]byte, 16)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := (&inflation{ctx: ctx, r: strings.NewReader("data")}).Read(buf); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: err = %v", err)
+	}
+	full := &inflation{ctx: context.Background(), r: strings.NewReader("data"), n: maxInflate}
+	if _, err := full.Read(buf); !errors.Is(err, errInflate) {
+		t.Errorf("over limit: err = %v", err)
+	}
 }
