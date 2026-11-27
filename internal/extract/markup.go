@@ -111,14 +111,20 @@ func xmlText(r io.Reader, sb *strings.Builder, text map[string]bool, seps map[st
 	}
 }
 
-// zipText runs each on every entry of the zip archive at path whose name matches,
-// in natural order (slide2 before slide10).
+// zipText opens in as a zip archive and returns the text entriesText gives for it.
 func zipText(in *input, match *regexp.Regexp, each func(io.Reader, *strings.Builder) error) (string, error) {
 	zr, done, err := in.zip()
 	if err != nil {
 		return "", err
 	}
 	defer done()
+	return entriesText(zr, match, each)
+}
+
+// entriesText runs each on every entry of zr whose name matches, in natural order
+// (slide2 before slide10). Each entry is read within maxText, and the text of all of
+// them together is cut to maxText bytes at a UTF-8 boundary.
+func entriesText(zr *zip.Reader, match *regexp.Regexp, each func(io.Reader, *strings.Builder) error) (string, error) {
 	var sb strings.Builder
 	for _, f := range entries(zr, match) {
 		if sb.Len() >= maxText {
@@ -129,17 +135,11 @@ func zipText(in *input, match *regexp.Regexp, each func(io.Reader, *strings.Buil
 		}
 		sb.WriteByte('\n')
 	}
-	return capped(&sb), nil
-}
-
-// capped returns the text in sb, cut to maxText bytes at a UTF-8 boundary. Each zip
-// entry is read within maxText, so this bounds the text of the whole document.
-func capped(sb *strings.Builder) string {
 	s := sb.String()
 	if len(s) > maxText {
 		s = string(trimPartialRune([]byte(s[:maxText])))
 	}
-	return s
+	return s, nil
 }
 
 func entries(zr *zip.Reader, match *regexp.Regexp) []*zip.File {
@@ -222,17 +222,9 @@ func xlsx(in *input) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("shared strings: %w", err)
 	}
-	var sb strings.Builder
-	for _, f := range entries(zr, xlsxSheets) {
-		if sb.Len() >= maxText {
-			break
-		}
-		if err := withEntry(f, func(r io.Reader) error { return sheetText(r, shared, &sb) }); err != nil {
-			return "", fmt.Errorf("%s: %w", f.Name, err)
-		}
-		sb.WriteByte('\n')
-	}
-	return capped(&sb), nil
+	return entriesText(zr, xlsxSheets, func(r io.Reader, sb *strings.Builder) error {
+		return sheetText(r, shared, sb)
+	})
 }
 
 // sharedStrings reads the workbook's string table, which cells of type "s" index into.

@@ -26,7 +26,8 @@ type command struct {
 	summary string
 	help    string // shown after the usage line, before the flags
 	after   string // shown after the flags
-	flags   func(fs *flag.FlagSet) func(fs *flag.FlagSet, db string) error
+	// flags defines the command's flags on fs and returns the function that runs it.
+	flags func(fs *flag.FlagSet) (run func(db string) error)
 }
 
 var commands = []*command{indexCmd, searchCmd, statsCmd}
@@ -89,13 +90,13 @@ so far and removing nothing.
   concord index -hidden -max-size 500 ~/notes
   concord index -retry ~/Documents        after installing pdftotext
 `,
-	flags: func(fs *flag.FlagSet) func(*flag.FlagSet, string) error {
+	flags: func(fs *flag.FlagSet) func(db string) error {
 		hidden := fs.Bool("hidden", false, "include hidden (dot) files and directories")
 		maxMB := fs.Int64("max-size", 100, "skip files larger than this many `MB`; 0 means no limit")
 		retry := fs.Bool("retry", false, "extract again unchanged files that failed before")
 		workers := fs.Int("j", 0, "extract `N` files at a time (default one per CPU)")
 		verbose := fs.Bool("v", false, "print each file as it is indexed")
-		return func(fs *flag.FlagSet, db string) error {
+		return func(db string) error {
 			if fs.NArg() == 0 {
 				return usageError("no paths given")
 			}
@@ -156,10 +157,10 @@ With -raw, the query uses SQLite FTS5 syntax. Quote it for your shell:
   concord search -n 5 'kube*'
   concord search -raw '"annual report" NOT draft'
 `,
-	flags: func(fs *flag.FlagSet) func(*flag.FlagSet, string) error {
+	flags: func(fs *flag.FlagSet) func(db string) error {
 		limit := fs.Int("n", 20, "show at most `N` results")
 		raw := fs.Bool("raw", false, "read the query as SQLite FTS5 query syntax")
-		return func(fs *flag.FlagSet, db string) error {
+		return func(db string) error {
 			q := strings.Join(fs.Args(), " ")
 			if !*raw {
 				q = index.Query(q)
@@ -208,9 +209,9 @@ extracted. Such documents are still found by name.
 	after: `A failure caused by a missing tool (for example "pdftotext is not installed")
 is fixed by installing it and running 'concord index -retry'.
 `,
-	flags: func(fs *flag.FlagSet) func(*flag.FlagSet, string) error {
+	flags: func(fs *flag.FlagSet) func(db string) error {
 		failed := fs.Bool("failed", false, "also list each failed document with its error")
-		return func(fs *flag.FlagSet, db string) error {
+		return func(db string) error {
 			if fs.NArg() > 0 {
 				return usageError("unexpected arguments: " + strings.Join(fs.Args(), " "))
 			}
@@ -334,7 +335,7 @@ func run(args []string) int {
 		}
 		return fail(name, usageError(err.Error()))
 	}
-	if err := runCmd(fs, *db); err != nil {
+	if err := runCmd(*db); err != nil {
 		return fail(name, err)
 	}
 	return 0
@@ -350,9 +351,9 @@ func fail(name string, err error) int {
 	fmt.Fprintf(os.Stderr, "%s: %v\n", prefix, err)
 	var ue usageError
 	if name == "" || errors.As(err, &ue) {
-		topic := strings.Replace(prefix, "concord", "concord help", 1)
-		if name == "help" {
-			topic = "concord help"
+		topic := "concord help"
+		if name != "" && name != "help" {
+			topic += " " + name
 		}
 		fmt.Fprintf(os.Stderr, "Run '%s' for usage.\n", topic)
 		return 2

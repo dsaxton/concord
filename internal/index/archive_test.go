@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -44,17 +45,7 @@ func locations(t *testing.T, ix *Index, q string) []string {
 	return out
 }
 
-func equal(a []string, b ...string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
+func equal(a []string, b ...string) bool { return slices.Equal(a, b) }
 
 func TestArchiveMembers(t *testing.T) {
 	dir := t.TempDir()

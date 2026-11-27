@@ -45,7 +45,7 @@ type extraction struct {
 // extract adds the documents in in, which is found at member, to x.docs.
 func (x *extraction) extract(in *input, member string, depth int) {
 	kind := detect(in)
-	if containers[kind] && depth >= maxDepth {
+	if formats[kind].container && depth >= maxDepth {
 		x.docs = append(x.docs, Doc{Member: member, Err: errTooDeep})
 		return
 	}
@@ -66,7 +66,7 @@ func (x *extraction) extract(in *input, member string, depth int) {
 	case ".eml":
 		x.mail(in, member, depth)
 	default:
-		text, err := leaves[kind](x.ctx, in)
+		text, err := formats[kind].leaf(x.ctx, in)
 		x.docs = append(x.docs, Doc{Member: member, Text: text, Err: err})
 	}
 }

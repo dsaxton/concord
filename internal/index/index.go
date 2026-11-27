@@ -293,6 +293,9 @@ func Location(path, member string) string {
 func (ix *Index) under(roots []string) (map[string]known, error) {
 	out := map[string]known{}
 	for _, root := range roots {
+		// Paths below root sort in [root+sep, root+(sep+1)), as no byte falls between
+		// the two. A range, unlike LIKE, needs no escaping of % and _ and can use the
+		// UNIQUE (path, member) index.
 		lo := strings.TrimSuffix(root, string(filepath.Separator)) + string(filepath.Separator)
 		hi := lo[:len(lo)-1] + string(rune(filepath.Separator+1))
 		rows, err := ix.db.Query(`

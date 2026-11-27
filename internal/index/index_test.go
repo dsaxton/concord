@@ -2,11 +2,31 @@ package index
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func mk(t *testing.T, dir, name, content string) {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func open(t *testing.T) *Index {
+	t.Helper()
+	ix, err := Open(filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ix.Close() })
+	return ix
+}
 
 func paths(t *testing.T, ix *Index, q string) []string {
 	t.Helper()
@@ -23,25 +43,13 @@ func paths(t *testing.T, ix *Index, q string) []string {
 
 func TestUpdateAndSearch(t *testing.T) {
 	dir := t.TempDir()
-	put := func(name, content string) {
-		t.Helper()
-		p := filepath.Join(dir, name)
-		os.MkdirAll(filepath.Dir(p), 0o755)
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	put("a.txt", "the quick brown fox jumps")
-	put("sub/b.md", "a lazy dog sleeps")
-	put(".hidden/c.txt", "fox in hiding")
-	put("broken.docx", "not a zip file")
-	put("image.bin", "\x00\x01\x02")
+	mk(t, dir, "a.txt", "the quick brown fox jumps")
+	mk(t, dir, "sub/b.md", "a lazy dog sleeps")
+	mk(t, dir, ".hidden/c.txt", "fox in hiding")
+	mk(t, dir, "broken.docx", "not a zip file")
+	mk(t, dir, "image.bin", "\x00\x01\x02")
 
-	ix, err := Open(filepath.Join(t.TempDir(), "index.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ix.Close()
+	ix := open(t)
 	update := func() Result {
 		t.Helper()
 		res, err := ix.Update(context.Background(), []string{dir}, Options{})
@@ -78,7 +86,7 @@ func TestUpdateAndSearch(t *testing.T) {
 		t.Errorf("second update: %+v", res)
 	}
 
-	put("a.txt", "now about cats")
+	mk(t, dir, "a.txt", "now about cats")
 	future := time.Now().Add(time.Hour)
 	os.Chtimes(filepath.Join(dir, "a.txt"), future, future)
 	os.Remove(filepath.Join(dir, "sub", "b.md"))
@@ -110,13 +118,9 @@ func TestUpdateAndSearch(t *testing.T) {
 
 func TestUpdateScopedToRoot(t *testing.T) {
 	a, b := t.TempDir(), t.TempDir()
-	os.WriteFile(filepath.Join(a, "one.txt"), []byte("alpha"), 0o644)
-	os.WriteFile(filepath.Join(b, "two.txt"), []byte("beta"), 0o644)
-	ix, err := Open(filepath.Join(t.TempDir(), "index.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ix.Close()
+	mk(t, a, "one.txt", "alpha")
+	mk(t, b, "two.txt", "beta")
+	ix := open(t)
 	ctx := context.Background()
 	if _, err := ix.Update(ctx, []string{a, b}, Options{}); err != nil {
 		t.Fatal(err)
@@ -141,5 +145,115 @@ func TestQuery(t *testing.T) {
 		if got := Query(in); got != want {
 			t.Errorf("Query(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestUnreadableDirKeepsEntries(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any directory")
+	}
+	dir := t.TempDir()
+	mk(t, dir, "sub/a.txt", "alpha zebra")
+	mk(t, dir, "sub/b.txt", "beta zebra")
+	ix := open(t)
+	ctx := context.Background()
+	if _, err := ix.Update(ctx, []string{dir}, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(dir, "sub")
+	os.Chmod(sub, 0)
+	defer os.Chmod(sub, 0o755)
+	if res, err := ix.Update(ctx, []string{dir}, Options{}); err != nil || res.Removed != 0 {
+		t.Errorf("update with unreadable dir: %+v %v", res, err)
+	}
+	if got := paths(t, ix, "zebra"); len(got) != 2 {
+		t.Errorf("entries under unreadable dir lost: %v", got)
+	}
+}
+
+func TestSkippedFilesKept(t *testing.T) {
+	dir := t.TempDir()
+	mk(t, dir, ".notes/x.txt", "hidden zebra")
+	mk(t, dir, "big.txt", "big zebra")
+	ix := open(t)
+	ctx := context.Background()
+	if _, err := ix.Update(ctx, []string{dir}, Options{Hidden: true}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := ix.Update(ctx, []string{dir}, Options{MaxSize: 4}); err != nil || res.Removed != 0 {
+		t.Errorf("update skipping hidden and large files: %+v %v", res, err)
+	}
+	if got := paths(t, ix, "zebra"); len(got) != 2 {
+		t.Errorf("skipped files lost: %v", got)
+	}
+	os.Remove(filepath.Join(dir, "big.txt"))
+	if res, _ := ix.Update(ctx, []string{dir}, Options{}); res.Removed != 1 {
+		t.Errorf("deleted file not removed: %+v", res)
+	}
+}
+
+func TestFailedWriteRolledBack(t *testing.T) {
+	dir := t.TempDir()
+	mk(t, dir, "bad.txt", "boom zebra")
+	ix := open(t)
+	// Make the fts insert fail after the docs upsert has run.
+	ix.db.Exec(`DROP TABLE fts`)
+	if _, err := ix.db.Exec(`CREATE TABLE fts (name, body CHECK (body NOT LIKE '%boom%'))`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := ix.Update(ctx, []string{dir}, Options{}); err == nil {
+		t.Fatal("expected the injected write error")
+	}
+	var docs int
+	ix.db.QueryRow(`SELECT count(*) FROM docs`).Scan(&docs)
+	if docs != 0 {
+		t.Errorf("%d docs rows committed without text", docs)
+	}
+	ix.db.Exec(`DROP TABLE fts`)
+	ix.db.Exec(`CREATE VIRTUAL TABLE fts USING fts5(name, body, tokenize = 'porter unicode61 remove_diacritics 2')`)
+	if res, err := ix.Update(ctx, []string{dir}, Options{}); err != nil || res.Indexed != 1 {
+		t.Errorf("retry after fault: %+v %v", res, err)
+	}
+	if got := paths(t, ix, "zebra"); len(got) != 1 {
+		t.Errorf("file not searchable after retry: %v", got)
+	}
+}
+
+func TestCancelDoesNotRecordFailures(t *testing.T) {
+	tools := t.TempDir()
+	os.WriteFile(filepath.Join(tools, "pdftotext"), []byte("#!/bin/sh\nsleep 30\n"), 0o755)
+	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dir := t.TempDir()
+	mk(t, dir, "a.pdf", "%PDF-1.4\n")
+	ix := open(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := ix.Update(ctx, []string{dir}, Options{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v", err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("cancel waited %v for the tool", d)
+	}
+	if st, _ := ix.Stats(); st.Docs != 0 || len(st.Failures) != 0 {
+		t.Errorf("interrupted file recorded: %+v", st)
+	}
+}
+
+func TestOpenPathWithURISyntax(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a?b#c%d.db")
+	ix, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	if _, err := os.Stat(p); err != nil {
+		t.Errorf("database not at %s: %v", p, err)
+	}
+	var mode string
+	if err := ix.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
+		t.Errorf("journal_mode = %q, %v; want wal", mode, err)
 	}
 }

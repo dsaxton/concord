@@ -1,14 +1,17 @@
 package extract
 
 import (
-	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func write(t *testing.T, name, content string) string {
@@ -22,24 +25,11 @@ func write(t *testing.T, name, content string) string {
 
 func writeZip(t *testing.T, name string, entries map[string]string) string {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), name)
-	f, err := os.Create(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zw := zip.NewWriter(f)
+	var files []file
 	for n, c := range entries {
-		w, err := zw.Create(n)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w.Write([]byte(c))
+		files = append(files, file{n, c})
 	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-	return p
+	return write(t, name, zipBytes(t, files...))
 }
 
 // check extracts path and requires each of want in the text of the file itself.
@@ -71,6 +61,23 @@ func TestText(t *testing.T) {
 	}
 }
 
+func TestTruncationKeepsUTF8(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a 64 MiB file")
+	}
+	var buf bytes.Buffer
+	buf.WriteString("café ")
+	buf.Write(bytes.Repeat([]byte("a"), maxText-buf.Len()-1))
+	buf.WriteString("é more text") // the cap falls inside this é
+	got, err := textDoc(fileInput(write(t, "big.txt", buf.String())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got, "café") || !utf8.ValidString(got) || strings.Contains(got, "�") {
+		t.Errorf("head decoded as %q", got[:8])
+	}
+}
+
 func TestHTML(t *testing.T) {
 	got := check(t, write(t, "page.html",
 		`<html><head><title>Title here</title><style>.x{}</style><script>var hidden=1</script></head>
@@ -78,6 +85,28 @@ func TestHTML(t *testing.T) {
 		"Title here", "First & second", "third")
 	if strings.Contains(got, "hidden") || strings.Contains(got, ".x{}") {
 		t.Errorf("script or style leaked into %q", got)
+	}
+}
+
+func TestHTMLEncodings(t *testing.T) {
+	u16 := []byte{0xFF, 0xFE}
+	for _, r := range "<html><body><p>hello world</p></body></html>" {
+		u16 = append(u16, byte(r), 0)
+	}
+	check(t, write(t, "u16.html", string(u16)), "hello world")
+	got := check(t, write(t, "l1.html", "<html><body><p>caf\xe9</p></body></html>"), "café")
+	if !utf8.ValidString(got) {
+		t.Errorf("invalid UTF-8: %q", got)
+	}
+}
+
+func TestHTMLVoidAndUnclosedBlockTags(t *testing.T) {
+	var sb strings.Builder
+	if err := htmlText(strings.NewReader("<body>alpha<br>beta<p>one<p>two<ul><li>x<li>y</ul></body>"), &sb); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Fields(sb.String()), []string{"alpha", "beta", "one", "two", "x", "y"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
@@ -102,6 +131,29 @@ func TestXLSX(t *testing.T) {
 	}), "Revenue\t1234.5", "Northeast\tinline text\t99", "second sheet")
 	if strings.Contains(got, "SUM") {
 		t.Errorf("formula leaked into %q", got)
+	}
+}
+
+func TestXLSXSharedStringRepeatCapped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("extracts over 64 MiB of text")
+	}
+	var sheet strings.Builder
+	sheet.WriteString(`<worksheet><sheetData><row>`)
+	for range 100 {
+		sheet.WriteString(`<c t="s"><v>0</v></c>`)
+	}
+	sheet.WriteString(`</row></sheetData></worksheet>`)
+	p := writeZip(t, "big.xlsx", map[string]string{
+		"xl/sharedStrings.xml":     `<sst><si><t>` + strings.Repeat("cell ", 1<<20/5) + `</t></si></sst>`,
+		"xl/worksheets/sheet1.xml": sheet.String(),
+	})
+	got, err := xlsx(fileInput(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) > maxText {
+		t.Errorf("text is %d bytes, want at most %d", len(got), maxText)
 	}
 }
 
@@ -130,6 +182,24 @@ func TestEPUB(t *testing.T) {
 	}), "Call me Ishmael.")
 }
 
+func TestZipTextCapped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("extracts over 64 MiB of text")
+	}
+	page := "<p>" + strings.Repeat("word ", 1<<20/5) + "</p>"
+	chapters := map[string]string{}
+	for i := range 80 {
+		chapters[fmt.Sprintf("ch%d.html", i)] = page
+	}
+	got, err := epub(fileInput(writeZip(t, "book.epub", chapters)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) > maxText || len(got) < maxText/2 {
+		t.Errorf("text is %d bytes, want at most %d", len(got), maxText)
+	}
+}
+
 func TestRTF(t *testing.T) {
 	got := check(t, write(t, "a.rtf",
 		`{\rtf1\ansi{\fonttbl{\f0 Times;}}{\*\generator Word;}{\info{\title Secret}}`+
@@ -137,6 +207,28 @@ func TestRTF(t *testing.T) {
 		"Hello bold world\n", "naïve € euro {braces}")
 	if strings.Contains(got, "Times") || strings.Contains(got, "Secret") || strings.Contains(got, "?") {
 		t.Errorf("non-text destination leaked into %q", got)
+	}
+}
+
+func TestRTFSurrogatePair(t *testing.T) {
+	if got := rtfText([]byte(`{\rtf1 smile \u-10179 ?\u-8704 ? end}`)); got != "smile \U0001F600 end" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestRTFDeepNesting(t *testing.T) {
+	const n = 100000
+	doc := `{\rtf1 before ` + strings.Repeat("{", n) + "deep" + strings.Repeat("}", n) + ` {\fonttbl Arial;} after}`
+	if got, want := strings.Fields(rtfText([]byte(doc))), []string{"before", "deep", "after"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	open := []byte(strings.Repeat("{", 1<<22))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	rtfText(open)
+	runtime.ReadMemStats(&after)
+	if n := after.TotalAlloc - before.TotalAlloc; n > 16<<20 {
+		t.Errorf("4 MiB of '{' allocated %d MiB", n>>20)
 	}
 }
 
@@ -200,4 +292,48 @@ func TestPDF(t *testing.T) {
 		t.Skip("pdftotext not installed")
 	}
 	check(t, write(t, "a.pdf", minimalPDF("Hello from a PDF")), "Hello from a PDF")
+}
+
+// fakeTool puts an executable shell script called name first on PATH.
+func fakeTool(t *testing.T, name, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestToolOutputCapped(t *testing.T) {
+	fakeTool(t, "pdftotext", "head -c 100000000 /dev/zero | tr '\\0' 'a'")
+	got, err := formats[".pdf"].leaf(context.Background(), fileInput(write(t, "x.pdf", "%PDF-1.4\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != maxText {
+		t.Errorf("got %d bytes, want the cap of %d", len(got), maxText)
+	}
+}
+
+func TestToolSilentFailureReported(t *testing.T) {
+	fakeTool(t, "catppt", "echo \"$1 is not OLE file or Error\" >&2")
+	ppt := command("catppt", "{}")
+	if _, err := ppt(context.Background(), fileInput(write(t, "x.ppt", "garbage"))); err == nil || !strings.Contains(err.Error(), "not OLE file") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestToolWarningWithTextSucceeds(t *testing.T) {
+	fakeTool(t, "catppt", "echo 'slide text'; echo 'warning: odd record' >&2")
+	ppt := command("catppt", "{}")
+	if got, err := ppt(context.Background(), fileInput(write(t, "x.ppt", "x"))); err != nil || !strings.Contains(got, "slide text") {
+		t.Errorf("got %q, err = %v", got, err)
+	}
+}
+
+func TestToolErrorReported(t *testing.T) {
+	fakeTool(t, "pdftotext", "echo 'Syntax Error: broken xref' >&2; exit 1")
+	if _, err := formats[".pdf"].leaf(context.Background(), fileInput(write(t, "x.pdf", "%PDF-1.4\n"))); err == nil || !strings.Contains(err.Error(), "broken xref") {
+		t.Errorf("err = %v", err)
+	}
 }

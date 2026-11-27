@@ -7,9 +7,12 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -93,13 +96,7 @@ func wantText(t *testing.T, docs map[string]Doc, member, want string) {
 	}
 }
 
-func keys(m map[string]Doc) []string {
-	var ks []string
-	for k := range m {
-		ks = append(ks, k)
-	}
-	return ks
-}
+func keys(m map[string]Doc) []string { return slices.Collect(maps.Keys(m)) }
 
 func TestZipArchive(t *testing.T) {
 	inner := zipBytes(t, file{"deep.txt", "nested words"})
@@ -241,5 +238,41 @@ func TestUncompressedName(t *testing.T) {
 		if got := uncompressedName(in); got != want {
 			t.Errorf("uncompressedName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestTarEntryLimit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a tar of over 100000 entries")
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	for i := range maxEntries + 1 {
+		if err := tw.WriteHeader(&tar.Header{Name: fmt.Sprintf(".junk%d", i), Mode: 0o644}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tw.Close()
+	zw.Close()
+	doc := Extract(context.Background(), write(t, "many.tar.gz", buf.String()))[0]
+	if !errors.Is(doc.Err, errEntries) {
+		t.Errorf("err = %v, want %v", doc.Err, errEntries)
+	}
+	if n := strings.Count(doc.Text, "\n") + 1; n > maxEntries {
+		t.Errorf("%d names listed, want at most %d", n, maxEntries)
+	}
+}
+
+func TestInflationLimits(t *testing.T) {
+	buf := make([]byte, 16)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := (&inflation{ctx: ctx, r: strings.NewReader("data")}).Read(buf); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: err = %v", err)
+	}
+	full := &inflation{ctx: context.Background(), r: strings.NewReader("data"), n: maxInflate}
+	if _, err := full.Read(buf); !errors.Is(err, errInflate) {
+		t.Errorf("over limit: err = %v", err)
 	}
 }

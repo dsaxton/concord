@@ -32,7 +32,7 @@ func detect(in *input) string {
 		return f
 	}
 	ext := strings.ToLower(filepath.Ext(in.name))
-	if (leaves[ext] != nil || containers[ext]) && (!textFormats[ext] || isText(head)) {
+	if f, ok := formats[ext]; ok && (!f.textOnly || isText(head)) {
 		return ext
 	}
 	if isText(head) {
@@ -40,9 +40,6 @@ func detect(in *input) string {
 	}
 	return ""
 }
-
-// textFormats are formats whose extension is trusted only for content that is text.
-var textFormats = map[string]bool{".txt": true, ".html": true, ".htm": true, ".xhtml": true, ".eml": true, ".rtf": true}
 
 var (
 	magicGzip  = []byte("\x1F\x8B")
@@ -96,12 +93,6 @@ func isText(head []byte) bool {
 	return strings.HasPrefix(http.DetectContentType(head), "text/")
 }
 
-// zipDocs are the document formats stored as zip files.
-var zipDocs = map[string]bool{
-	".docx": true, ".docm": true, ".xlsx": true, ".xlsm": true, ".pptx": true, ".pptm": true,
-	".odt": true, ".ods": true, ".odp": true, ".epub": true,
-}
-
 // zipFormat identifies a zip-based document by the entries it contains. Without such
 // entries, an extension naming a zip-based document format decides (some producers omit
 // the mimetype entry), and any other zip is a plain archive, ".zip".
@@ -137,7 +128,7 @@ func zipFormat(in *input) string {
 			}
 		}
 	}
-	if zipDocs[strings.ToLower(filepath.Ext(in.name))] {
+	if formats[strings.ToLower(filepath.Ext(in.name))].zipDoc {
 		return "" // let the extension decide
 	}
 	return ".zip"

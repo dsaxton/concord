@@ -46,31 +46,41 @@ func Extract(ctx context.Context, path string) []Doc {
 // leaf extracts the text of a single document.
 type leaf func(ctx context.Context, in *input) (string, error)
 
-// leaves maps each format Detect reports, other than containers, to its extractor.
-var leaves = map[string]leaf{
-	".txt":   builtin(textDoc),
-	".pdf":   command("pdftotext", "-q", "-enc", "UTF-8", "{}", "-"),
-	".html":  builtin(htmlDoc),
-	".htm":   builtin(htmlDoc),
-	".xhtml": builtin(htmlDoc),
-	".docx":  builtin(docx),
-	".docm":  builtin(docx),
-	".xlsx":  builtin(xlsx),
-	".xlsm":  builtin(xlsx),
-	".pptx":  builtin(pptx),
-	".pptm":  builtin(pptx),
-	".odt":   builtin(odf),
-	".ods":   builtin(odf),
-	".odp":   builtin(odf),
-	".epub":  builtin(epub),
-	".rtf":   builtin(rtfDoc),
-	".doc":   command("antiword", "-w", "0", "{}"),
-	".xls":   command("xls2csv", "-q", "0", "{}"),
-	".ppt":   command("catppt", "{}"),
+// format says how one of the formats Detect reports is handled.
+type format struct {
+	leaf      leaf // extracts the text; nil for containers
+	container bool // holds other documents
+	textOnly  bool // the extension is trusted only for content that is text
+	zipDoc    bool // a document stored as a zip file
 }
 
-// containers are the formats that hold other documents.
-var containers = map[string]bool{".zip": true, ".tar": true, ".gz": true, ".bz2": true, ".eml": true}
+// formats maps each format Detect reports to how it is handled.
+var formats = map[string]format{
+	".txt":   {leaf: builtin(textDoc), textOnly: true},
+	".html":  {leaf: builtin(htmlDoc), textOnly: true},
+	".htm":   {leaf: builtin(htmlDoc), textOnly: true},
+	".xhtml": {leaf: builtin(htmlDoc), textOnly: true},
+	".rtf":   {leaf: builtin(rtfDoc), textOnly: true},
+	".docx":  {leaf: builtin(docx), zipDoc: true},
+	".docm":  {leaf: builtin(docx), zipDoc: true},
+	".xlsx":  {leaf: builtin(xlsx), zipDoc: true},
+	".xlsm":  {leaf: builtin(xlsx), zipDoc: true},
+	".pptx":  {leaf: builtin(pptx), zipDoc: true},
+	".pptm":  {leaf: builtin(pptx), zipDoc: true},
+	".odt":   {leaf: builtin(odf), zipDoc: true},
+	".ods":   {leaf: builtin(odf), zipDoc: true},
+	".odp":   {leaf: builtin(odf), zipDoc: true},
+	".epub":  {leaf: builtin(epub), zipDoc: true},
+	".pdf":   {leaf: command("pdftotext", "-q", "-enc", "UTF-8", "{}", "-")},
+	".doc":   {leaf: command("antiword", "-w", "0", "{}")},
+	".xls":   {leaf: command("xls2csv", "-q", "0", "{}")},
+	".ppt":   {leaf: command("catppt", "{}")},
+	".zip":   {container: true},
+	".tar":   {container: true},
+	".gz":    {container: true},
+	".bz2":   {container: true},
+	".eml":   {container: true, textOnly: true},
+}
 
 // builtin adapts an extractor that runs in-process and finishes quickly, so it does not
 // need to watch for cancellation.

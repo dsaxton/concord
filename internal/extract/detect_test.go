@@ -2,6 +2,7 @@ package extract
 
 import (
 	"encoding/binary"
+	"strings"
 	"testing"
 	"unicode/utf16"
 )
@@ -83,4 +84,36 @@ func TestMisnamedExtraction(t *testing.T) {
 	check(t, writeZip(t, "contract", map[string]string{
 		"word/document.xml": `<w:document xmlns:w="w"><w:p><w:r><w:t>Terms apply</w:t></w:r></w:p></w:document>`,
 	}), "Terms apply")
+}
+
+func TestBOMDoesNotHideFormat(t *testing.T) {
+	const bom = "\xEF\xBB\xBF"
+	mail := "From: a@example.com\r\nTo: b@example.com\r\nSubject: hi\r\n\r\nbody text\r\n"
+	if got := Detect(write(t, "mail", bom+mail)); got != ".eml" {
+		t.Errorf("mail with BOM detected as %q", got)
+	}
+	if got := Detect(write(t, "page", bom+"<!DOCTYPE html><p>hello</p>")); got != ".html" {
+		t.Errorf("html with BOM detected as %q", got)
+	}
+	check(t, write(t, "a.eml", bom+mail), "Subject: hi", "body text")
+}
+
+func TestMailWithLongHeaderBlock(t *testing.T) {
+	var h strings.Builder
+	h.WriteString("Return-Path: <a@example.com>\r\nDelivered-To: b@example.com\r\n")
+	for i := range 6 {
+		h.WriteString("Received: from mail" + string(rune('a'+i)) + ".example.com (mail.example.com [192.0.2.1])\r\n" +
+			"\tby mx.example.net with ESMTPS id abcdefghijkl\r\n\tfor <b@example.com>; Mon, 1 Jan 2024 00:00:00 +0000\r\n")
+	}
+	if h.Len() <= 1024 {
+		t.Fatal("From must start past the first kilobyte")
+	}
+	h.WriteString("From: a@example.com\r\nTo: b@example.com\r\nSubject: quarterly budget\r\n" +
+		"MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		"cXVhcnRlcmx5IGJ1ZGdldCByZXBvcnQ=\r\n") // "quarterly budget report"
+	p := write(t, "1700000000.M1P2.host,S=900:2,S", h.String())
+	if got := Detect(p); got != ".eml" {
+		t.Errorf("Detect = %q", got)
+	}
+	check(t, p, "quarterly budget report")
 }
