@@ -30,7 +30,10 @@ concord stats -failed                 # index size and files that could not be r
 Re-running `index` is incremental: only files whose size or modification time changed
 are re-extracted, and indexed files under the given paths that no longer exist are
 removed. Files outside the given paths are left alone, so different directories can be
-refreshed on different schedules (for example from cron).
+refreshed on different schedules (for example from cron). Files that still exist but are
+skipped on a run (hidden files without `-hidden`, files over `-max-size`, or anything in a
+directory that can't be read) keep what was indexed for them before. Interrupting a run
+with Ctrl-C keeps the work done so far and removes nothing.
 
 Words are stemmed (`jumping` finds `jumps`) and accents ignored (`cafe` finds `café`).
 File names are indexed too and weigh more than body text in ranking.

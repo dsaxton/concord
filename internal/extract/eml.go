@@ -2,6 +2,7 @@ package extract
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -21,8 +22,12 @@ func EML(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	br := bufio.NewReader(io.LimitReader(f, maxText))
+	if b, _ := br.Peek(len(bomUTF8)); bytes.Equal(b, bomUTF8) {
+		br.Discard(len(bomUTF8))
+	}
 	var sb strings.Builder
-	err = message(bufio.NewReader(io.LimitReader(f, maxText)), &sb, 0)
+	err = message(br, &sb, 0)
 	return sb.String(), err
 }
 
@@ -85,7 +90,7 @@ func mimePart(h textproto.MIMEHeader, body io.Reader, sb *strings.Builder, depth
 		err = htmlText(body, sb)
 	case strings.HasPrefix(mt, "text/"):
 		var b []byte
-		b, err = io.ReadAll(body)
+		b, err = readCapped(body)
 		sb.WriteString(decode(b))
 	}
 	sb.WriteByte('\n')

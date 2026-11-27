@@ -43,23 +43,23 @@ func Detect(path string) string {
 }
 
 var byExt = map[string]Func{
-	".txt":   Text,
+	".txt":   builtin(Text),
 	".pdf":   PDF,
-	".html":  HTML,
-	".htm":   HTML,
-	".xhtml": HTML,
-	".docx":  DOCX,
-	".docm":  DOCX,
-	".xlsx":  XLSX,
-	".xlsm":  XLSX,
-	".pptx":  PPTX,
-	".pptm":  PPTX,
-	".odt":   ODF,
-	".ods":   ODF,
-	".odp":   ODF,
-	".epub":  EPUB,
-	".rtf":   RTF,
-	".eml":   EML,
+	".html":  builtin(HTML),
+	".htm":   builtin(HTML),
+	".xhtml": builtin(HTML),
+	".docx":  builtin(DOCX),
+	".docm":  builtin(DOCX),
+	".xlsx":  builtin(XLSX),
+	".xlsm":  builtin(XLSX),
+	".pptx":  builtin(PPTX),
+	".pptm":  builtin(PPTX),
+	".odt":   builtin(ODF),
+	".ods":   builtin(ODF),
+	".odp":   builtin(ODF),
+	".epub":  builtin(EPUB),
+	".rtf":   builtin(RTF),
+	".eml":   builtin(EML),
 	".doc":   command("antiword", "-w", "0"),
 	".xls":   command("xls2csv", "-q", "0"),
 	".ppt":   command("catppt"),
@@ -87,12 +87,24 @@ func byContent(path string, head []byte) string {
 		return oleFormat(path, head)
 	case !isText(head):
 		return ""
-	case looksLikeMail(head):
+	}
+	text := asUTF8(head)
+	switch {
+	case startsWithField(text) && looksLikeMail(asUTF8(readHead(path, maxMailHeader))):
 		return ".eml"
-	case strings.HasPrefix(http.DetectContentType(head), "text/html"):
+	case strings.HasPrefix(http.DetectContentType(text), "text/html"):
 		return ".html"
 	}
 	return ""
+}
+
+// maxMailHeader is how much of a file is searched for a mail header block. Received,
+// DKIM and ARC fields often push From well past the first kilobyte.
+const maxMailHeader = 64 << 10
+
+// asUTF8 decodes the start of a text file to UTF-8 without a byte order mark, for sniffing.
+func asUTF8(head []byte) []byte {
+	return []byte(decode(trimPartialRune(head)))
 }
 
 func readHead(path string, n int) []byte {
@@ -190,6 +202,18 @@ var mailFields = map[string]bool{
 	"received": true, "return-path": true, "delivered-to": true, "mime-version": true,
 }
 
+// startsWithField reports whether text starts with something shaped like a header field.
+func startsWithField(text []byte) bool {
+	line, _, _ := bytes.Cut(text, []byte("\n"))
+	_, ok := fieldName(string(line))
+	return ok
+}
+
+func fieldName(line string) (string, bool) {
+	name, _, ok := strings.Cut(line, ":")
+	return name, ok && name != "" && !strings.ContainsAny(name, " \t")
+}
+
 // looksLikeMail reports whether head starts with an RFC 5322 header block that has a
 // From field and at least two other common mail fields.
 func looksLikeMail(head []byte) bool {
@@ -207,8 +231,8 @@ func looksLikeMail(head []byte) bool {
 			}
 			continue // folded continuation of the previous field
 		}
-		name, _, ok := strings.Cut(l, ":")
-		if !ok || name == "" || strings.ContainsAny(name, " \t") {
+		name, ok := fieldName(l)
+		if !ok {
 			return false
 		}
 		name = strings.ToLower(name)

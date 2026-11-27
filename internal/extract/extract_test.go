@@ -2,6 +2,7 @@ package extract
 
 import (
 	"archive/zip"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -48,7 +49,7 @@ func check(t *testing.T, path string, want ...string) string {
 	if fn == nil {
 		t.Fatalf("no extractor for %s", path)
 	}
-	got, err := fn(path)
+	got, err := fn(context.Background(), path)
 	if err != nil {
 		t.Fatalf("extract %s: %v", path, err)
 	}

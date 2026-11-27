@@ -3,6 +3,7 @@ package extract
 import (
 	"strconv"
 	"strings"
+	"unicode/utf16"
 )
 
 // RTF extracts the text of a Rich Text Format document.
@@ -30,7 +31,8 @@ type rtfGroup struct {
 func rtfText(b []byte) string {
 	var sb strings.Builder
 	stack := []rtfGroup{{uc: 1}}
-	pending := 0 // fallback characters still to skip after a \u escape
+	pending := 0  // fallback characters still to skip after a \u escape
+	var high rune // high surrogate from a \u escape, awaiting its low half
 	emit := func(r rune) {
 		if pending > 0 {
 			pending--
@@ -102,7 +104,18 @@ func rtfText(b []byte) string {
 						param += 65536
 					}
 					pending = 0
-					emit(rune(param))
+					switch r := rune(param); {
+					case r >= 0xD800 && r < 0xDC00:
+						high = r
+					case r >= 0xDC00 && r < 0xE000:
+						if high != 0 {
+							emit(utf16.DecodeRune(high, r))
+						}
+						high = 0
+					default:
+						high = 0
+						emit(r)
+					}
 					pending = top.uc
 				}
 			case c == '*':

@@ -24,7 +24,7 @@ func HTML(path string) (string, error) {
 	}
 	defer f.Close()
 	var sb strings.Builder
-	err = htmlText(io.LimitReader(f, maxText), &sb)
+	err = htmlText(f, &sb)
 	return sb.String(), err
 }
 
@@ -36,8 +36,13 @@ var htmlBlocks = map[string]bool{
 
 var htmlHidden = map[string]bool{"script": true, "style": true, "noscript": true, "template": true}
 
+// htmlText writes the visible text of the HTML read from r, decoded with decode.
 func htmlText(r io.Reader, sb *strings.Builder) error {
-	z := html.NewTokenizer(r)
+	b, err := readCapped(r)
+	if err != nil {
+		return err
+	}
+	z := html.NewTokenizer(strings.NewReader(decode(b)))
 	hidden := 0
 	for {
 		switch z.Next() {

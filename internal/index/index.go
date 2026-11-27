@@ -91,6 +91,8 @@ type extracted struct {
 
 // Update brings the index in line with the files under roots: new and modified files are
 // extracted and indexed, and indexed files under roots that no longer exist are removed.
+// Files that exist but are skipped (hidden, too large, or in a directory that cannot be
+// read) keep whatever was indexed for them before.
 // If ctx is cancelled, work done so far is kept and nothing is removed.
 func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Result, error) {
 	var res Result
@@ -123,13 +125,14 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				text, err := j.fn(j.path)
+				text, err := j.fn(ctx, j.path)
 				out <- extracted{j, text, err}
 			}
 		}()
 	}
 
-	seen := map[string]bool{}
+	seen := map[string]bool{} // files found on disk
+	var keep []string         // paths whose indexed files are kept without being walked
 	var unchanged int
 	var walkErr error
 	go func() {
@@ -142,9 +145,11 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 				}
 				if err != nil {
 					fmt.Fprintf(opt.Log, "%s: %v\n", path, err)
+					keep = append(keep, path)
 					return nil
 				}
 				if path != root && !opt.Hidden && strings.HasPrefix(d.Name(), ".") {
+					keep = append(keep, path)
 					if d.IsDir() {
 						return filepath.SkipDir
 					}
@@ -153,20 +158,20 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 				if !d.Type().IsRegular() || seen[path] {
 					return nil
 				}
+				seen[path] = true
 				info, err := d.Info()
 				if err != nil || opt.MaxSize > 0 && info.Size() > opt.MaxSize {
 					return nil
 				}
 				j := job{path: path, mtime: info.ModTime().UnixNano(), size: info.Size()}
 				if p, ok := prev[path]; ok && p.mtime == j.mtime && p.size == j.size && !(p.failed && opt.Retry) {
-					seen[path] = true
 					unchanged++
 					return nil
 				}
 				if j.fn = extract.For(path); j.fn == nil {
+					seen[path] = false // no longer indexable
 					return nil
 				}
-				seen[path] = true
 				select {
 				case jobs <- j:
 				case <-ctx.Done():
@@ -181,7 +186,11 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 	}()
 
 	w := &writer{db: ix.db}
+	var dbErr error
 	for e := range out {
+		if ctx.Err() != nil {
+			continue // an interrupted extraction is not a failure of the file
+		}
 		if e.err != nil {
 			res.Failed++
 			fmt.Fprintf(opt.Log, "%s: %v\n", e.path, e.err)
@@ -191,28 +200,43 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 				fmt.Fprintln(opt.Log, e.path)
 			}
 		}
-		if err == nil {
-			err = w.put(e)
+		if dbErr == nil {
+			dbErr = w.put(e)
 		}
 	}
 	res.Unchanged = unchanged
-	if err == nil {
-		err = walkErr
+	if walkErr == nil {
+		walkErr = ctx.Err() // cancelled after the walk finished: still remove nothing
 	}
-	if err == nil {
+	if walkErr == nil && dbErr == nil {
 		for path := range prev {
-			if !seen[path] {
-				if err = w.remove(path); err != nil {
-					break
-				}
-				res.Removed++
+			if seen[path] || within(path, keep) {
+				continue
 			}
+			if dbErr = w.remove(path); dbErr != nil {
+				break
+			}
+			res.Removed++
 		}
 	}
-	if cerr := w.commit(); err == nil {
-		err = cerr
+	if dbErr != nil {
+		w.rollback()
+		return res, dbErr
 	}
-	return res, err
+	if err := w.commit(); err != nil {
+		return res, err
+	}
+	return res, walkErr
+}
+
+// within reports whether path is one of dirs or below one of them.
+func within(path string, dirs []string) bool {
+	for _, d := range dirs {
+		if path == d || strings.HasPrefix(path, d+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // under returns the indexed files at or below any of roots.
@@ -267,6 +291,14 @@ func (w *writer) step() error {
 		return w.commit()
 	}
 	return nil
+}
+
+// rollback discards the changes since the last commit.
+func (w *writer) rollback() {
+	if w.tx != nil {
+		w.tx.Rollback()
+		w.tx, w.n = nil, 0
+	}
 }
 
 func (w *writer) commit() error {
