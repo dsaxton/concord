@@ -19,9 +19,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// schemaVersion is kept in PRAGMA user_version. An index from an older version is
-// rebuilt empty: it only caches extracted text, so the next update fills it again.
-const schemaVersion = 2
+// schemaVersion is kept in PRAGMA user_version, and changes with the tables or with what
+// extraction records in them. An index from an older version is rebuilt empty: it only
+// caches extracted text, so the next update fills it again.
+const schemaVersion = 3
 
 // Each file has a row with member "" and, if it is an archive or email, one row per
 // document inside it. mtime and size are those of the file itself.
@@ -102,6 +103,7 @@ type Options struct {
 	Hidden  bool      // index hidden files and directories
 	MaxSize int64     // skip files larger than this many bytes; 0 means no limit
 	Retry   bool      // re-extract unchanged files whose extraction failed before
+	OCR     bool      // read PDF pages that have no text, such as scans, with OCR
 	Workers int       // concurrent extractions; 0 means one per CPU
 	Log     io.Writer // receives one line per failed document; nil discards
 	Verbose bool      // also log each file as it is indexed
@@ -164,7 +166,7 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				out <- extracted{j, extract.Extract(ctx, j.path)}
+				out <- extracted{j, extract.Extract(ctx, j.path, extract.Options{OCR: opt.OCR})}
 			}
 		}()
 	}
@@ -374,8 +376,8 @@ func (w *writer) commit() error {
 }
 
 // put replaces everything indexed for a file with its newly extracted documents. A
-// failed document is recorded with its error and only its name indexed, so it is not
-// retried until the file changes.
+// failed document is recorded with its error and indexed with its name and whatever
+// text was extracted, so it is not retried until the file changes or -retry is given.
 func (w *writer) put(e extracted) error {
 	if err := w.begin(); err != nil {
 		return err

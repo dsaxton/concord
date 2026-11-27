@@ -82,6 +82,12 @@ cannot be extracted is still found by its name, and is not retried until its
 file changes or -retry is given (for example after installing a missing tool).
 'concord stats -failed' lists such documents.
 
+PDF pages without text, such as scans, are read with OCR when -ocr is given.
+OCR takes several seconds a page, so without -ocr such a PDF is indexed with the
+text it has and counted as failed, and 'concord index -ocr -retry' reads it
+later. Up to 200 pages of one PDF are read, and words the OCR is unsure of
+(handwriting, photos) are left out. Needs pdftoppm and tesseract.
+
 Symbolic links are not followed. Ctrl-C stops the run, keeping the files indexed
 so far and removing nothing.
 `,
@@ -89,11 +95,13 @@ so far and removing nothing.
   concord index ~/Documents
   concord index -hidden -max-size 500 ~/notes
   concord index -retry ~/Documents        after installing pdftotext
+  concord index -ocr -retry ~/Documents   read scanned PDFs
 `,
 	flags: func(fs *flag.FlagSet) func(db string) error {
 		hidden := fs.Bool("hidden", false, "include hidden (dot) files and directories")
 		maxMB := fs.Int64("max-size", 100, "skip files larger than this many `MB`; 0 means no limit")
 		retry := fs.Bool("retry", false, "extract again unchanged files that failed before")
+		ocr := fs.Bool("ocr", false, "read PDF pages that have no text, such as scans, with OCR")
 		workers := fs.Int("j", 0, "extract `N` files at a time (default one per CPU)")
 		verbose := fs.Bool("v", false, "print each file as it is indexed")
 		return func(db string) error {
@@ -114,6 +122,7 @@ so far and removing nothing.
 				Hidden:  *hidden,
 				MaxSize: *maxMB << 20,
 				Retry:   *retry,
+				OCR:     *ocr,
 				Workers: *workers,
 				Log:     os.Stderr,
 				Verbose: *verbose,
@@ -207,7 +216,8 @@ inside archives and emails), and how many documents could not have their text
 extracted. Such documents are still found by name.
 `,
 	after: `A failure caused by a missing tool (for example "pdftotext is not installed")
-is fixed by installing it and running 'concord index -retry'.
+is fixed by installing it and running 'concord index -retry', and a PDF with
+pages that have no text by running 'concord index -ocr -retry'.
 `,
 	flags: func(fs *flag.FlagSet) func(db string) error {
 		failed := fs.Bool("failed", false, "also list each failed document with its error")
@@ -245,6 +255,8 @@ var tools = []struct{ name, formats, pkg string }{
 	{"antiword", "Word 97-2003 (.doc)", "antiword"},
 	{"xls2csv", "Excel 97-2003 (.xls)", "catdoc"},
 	{"catppt", "PowerPoint 97-2003 (.ppt)", "catdoc"},
+	{"pdftoppm", "scanned PDFs (index -ocr)", "poppler-utils"},
+	{"tesseract", "scanned PDFs (index -ocr)", "tesseract-ocr"},
 }
 
 const formatsHelp = `Supported formats:
@@ -259,7 +271,8 @@ const formatsHelp = `Supported formats:
   RTF             .rtf
   Email           .eml and extensionless messages (Maildir); headers, text
                   and HTML parts, and attached messages
-  PDF             .pdf             needs pdftotext
+  PDF             .pdf             needs pdftotext; pages without text, such
+                                   as scans, are read with index -ocr
   Legacy Office   .doc .xls .ppt   need antiword, xls2csv, catppt
 
 Containers:
@@ -278,7 +291,8 @@ File types are identified by content first, so misnamed files and files without
 an extension are handled. The extension decides only when the content does not,
 and a binary file is never read as text because of its extension. Files that
 match no format are indexed as plain text if they look like text and skipped
-otherwise. Mailboxes (mbox), 7z, rar and xz files, and images are not supported.
+otherwise. Mailboxes (mbox), 7z, rar and xz files, and image files are not
+supported.
 At most 64 MiB of text is indexed per document.
 
 External tools:

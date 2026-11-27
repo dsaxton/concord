@@ -69,7 +69,7 @@ func docxBytes(t *testing.T, text string) string {
 // extractAll returns the text of each document by member, failing on unexpected errors.
 func extractAll(t *testing.T, path string) map[string]Doc {
 	t.Helper()
-	docs := Extract(context.Background(), path)
+	docs := Extract(context.Background(), path, Options{})
 	if docs[0].Member != "" {
 		t.Fatalf("first document is %q, want the file itself", docs[0].Member)
 	}
@@ -199,7 +199,7 @@ func TestNestingLimit(t *testing.T) {
 		content = zipBytes(t, file{fmt.Sprintf("level%d.zip", i), content})
 	}
 	var tooDeep bool
-	for _, d := range Extract(context.Background(), write(t, "top.zip", content)) {
+	for _, d := range Extract(context.Background(), write(t, "top.zip", content), Options{}) {
 		if strings.HasSuffix(d.Member, "bottom.txt") {
 			t.Errorf("read past the nesting limit: %q", d.Member)
 		}
@@ -215,7 +215,7 @@ func TestMemberLimit(t *testing.T) {
 	for i := range maxMembers + 5 {
 		files = append(files, file{fmt.Sprintf("f%d.txt", i), "x"})
 	}
-	docs := Extract(context.Background(), write(t, "many.zip", zipBytes(t, files...)))
+	docs := Extract(context.Background(), write(t, "many.zip", zipBytes(t, files...)), Options{})
 	if docs[0].Err != errLimit {
 		t.Errorf("archive error = %v, want the member limit", docs[0].Err)
 	}
@@ -255,7 +255,7 @@ func TestTarEntryLimit(t *testing.T) {
 	}
 	tw.Close()
 	zw.Close()
-	doc := Extract(context.Background(), write(t, "many.tar.gz", buf.String()))[0]
+	doc := Extract(context.Background(), write(t, "many.tar.gz", buf.String()), Options{})[0]
 	if !errors.Is(doc.Err, errEntries) {
 		t.Errorf("err = %v, want %v", doc.Err, errEntries)
 	}

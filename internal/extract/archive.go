@@ -35,6 +35,7 @@ var (
 // extraction collects the documents found in one file.
 type extraction struct {
 	ctx     context.Context
+	opt     Options
 	docs    []Doc
 	used    map[string]bool // member paths assigned so far
 	members int
@@ -66,7 +67,7 @@ func (x *extraction) extract(in *input, member string, depth int) {
 	case ".eml":
 		x.mail(in, member, depth)
 	default:
-		text, err := formats[kind].leaf(x.ctx, in)
+		text, err := formats[kind].leaf(x.ctx, in, x.opt)
 		x.docs = append(x.docs, Doc{Member: member, Text: text, Err: err})
 	}
 }

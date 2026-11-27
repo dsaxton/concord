@@ -14,7 +14,8 @@ concord is pure Go (no cgo). PDF and legacy Office formats are read with
 standard external tools; install the ones you need:
 
 ```sh
-sudo apt install poppler-utils antiword catdoc   # pdftotext, antiword, xls2csv + catppt
+sudo apt install poppler-utils antiword catdoc tesseract-ocr
+# pdftotext and pdftoppm, antiword, xls2csv and catppt, tesseract (for -ocr)
 ```
 
 ## Usage
@@ -50,8 +51,18 @@ The index is stored at `$CONCORD_DB`, defaulting to `$XDG_DATA_HOME/concord/inde
 | `-hidden` | off | include dot-files and dot-directories |
 | `-max-size` | 100 | skip files larger than this many MB (0: no limit) |
 | `-retry` | off | re-extract unchanged files that failed before, e.g. after installing `pdftotext` |
+| `-ocr` | off | read PDF pages that have no text, such as scans, with OCR |
 | `-j` | CPUs | concurrent extractions |
 | `-v` | off | print each indexed file |
+
+### Scanned PDFs
+
+PDF pages without text, such as scans, are read with OCR (`pdftoppm` and `tesseract`)
+when `-ocr` is given. OCR takes several seconds a page, so without `-ocr` such a PDF is
+indexed with the text it has and listed by `stats -failed`, and
+`concord index -ocr -retry <paths>` reads it later. Up to 200 pages of one PDF are read,
+and words the OCR is unsure of are left out, which drops most of what it makes of
+handwriting and photos.
 
 ## Formats
 
@@ -59,7 +70,7 @@ The index is stored at `$CONCORD_DB`, defaulting to `$XDG_DATA_HOME/concord/inde
 | --- | --- | --- |
 | Plain text, source code, CSV, JSON, … | any | built in; UTF-8, UTF-16 with BOM, Latin-1 |
 | HTML | `.html .htm .xhtml` | built in |
-| PDF | `.pdf` | `pdftotext` |
+| PDF | `.pdf` | `pdftotext`; scanned pages with `-ocr` (`pdftoppm`, `tesseract`) |
 | Word | `.docx .docm` | built in (body, headers, footers, notes) |
 | Excel | `.xlsx .xlsm` | built in (all sheets, one row per line) |
 | PowerPoint | `.pptx .pptm` | built in (slides and speaker notes) |
@@ -112,4 +123,5 @@ errors.
 ## Not supported
 
 Symlinks are not followed. 7z, rar and xz files and mbox mailboxes are not unpacked,
-images are not OCRed, and there is no GUI or filesystem watcher.
+image files are not OCRed (scanned PDFs are, with `-ocr`), and there is no GUI or
+filesystem watcher.

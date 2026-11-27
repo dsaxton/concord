@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -38,7 +37,7 @@ func check(t *testing.T, path string, want ...string) string {
 	if Detect(path) == "" {
 		t.Fatalf("%s: unsupported", path)
 	}
-	doc := Extract(context.Background(), path)[0]
+	doc := Extract(context.Background(), path, Options{})[0]
 	if doc.Err != nil {
 		t.Fatalf("extract %s: %v", path, doc.Err)
 	}
@@ -262,38 +261,6 @@ AAECAw==
 }
 
 // minimalPDF builds a one-page PDF showing text, with a correct cross-reference table.
-func minimalPDF(text string) string {
-	stream := fmt.Sprintf("BT /F1 12 Tf 72 720 Td (%s) Tj ET", text)
-	objs := []string{
-		"<< /Type /Catalog /Pages 2 0 R >>",
-		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-		fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(stream), stream),
-		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-	}
-	var b strings.Builder
-	b.WriteString("%PDF-1.4\n")
-	offsets := make([]int, len(objs))
-	for i, o := range objs {
-		offsets[i] = b.Len()
-		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
-	}
-	xref := b.Len()
-	fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", len(objs)+1)
-	for _, off := range offsets {
-		fmt.Fprintf(&b, "%010d 00000 n \n", off)
-	}
-	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
-	return b.String()
-}
-
-func TestPDF(t *testing.T) {
-	if _, err := exec.LookPath("pdftotext"); err != nil {
-		t.Skip("pdftotext not installed")
-	}
-	check(t, write(t, "a.pdf", minimalPDF("Hello from a PDF")), "Hello from a PDF")
-}
-
 // fakeTool puts an executable shell script called name first on PATH.
 func fakeTool(t *testing.T, name, script string) {
 	t.Helper()
@@ -306,7 +273,7 @@ func fakeTool(t *testing.T, name, script string) {
 
 func TestToolOutputCapped(t *testing.T) {
 	fakeTool(t, "pdftotext", "head -c 100000000 /dev/zero | tr '\\0' 'a'")
-	got, err := formats[".pdf"].leaf(context.Background(), fileInput(write(t, "x.pdf", "%PDF-1.4\n")))
+	got, err := formats[".pdf"].leaf(context.Background(), fileInput(write(t, "x.pdf", "%PDF-1.4\n")), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +285,7 @@ func TestToolOutputCapped(t *testing.T) {
 func TestToolSilentFailureReported(t *testing.T) {
 	fakeTool(t, "catppt", "echo \"$1 is not OLE file or Error\" >&2")
 	ppt := command("catppt", "{}")
-	if _, err := ppt(context.Background(), fileInput(write(t, "x.ppt", "garbage"))); err == nil || !strings.Contains(err.Error(), "not OLE file") {
+	if _, err := ppt(context.Background(), fileInput(write(t, "x.ppt", "garbage")), Options{}); err == nil || !strings.Contains(err.Error(), "not OLE file") {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -326,14 +293,14 @@ func TestToolSilentFailureReported(t *testing.T) {
 func TestToolWarningWithTextSucceeds(t *testing.T) {
 	fakeTool(t, "catppt", "echo 'slide text'; echo 'warning: odd record' >&2")
 	ppt := command("catppt", "{}")
-	if got, err := ppt(context.Background(), fileInput(write(t, "x.ppt", "x"))); err != nil || !strings.Contains(got, "slide text") {
+	if got, err := ppt(context.Background(), fileInput(write(t, "x.ppt", "x")), Options{}); err != nil || !strings.Contains(got, "slide text") {
 		t.Errorf("got %q, err = %v", got, err)
 	}
 }
 
 func TestToolErrorReported(t *testing.T) {
 	fakeTool(t, "pdftotext", "echo 'Syntax Error: broken xref' >&2; exit 1")
-	if _, err := formats[".pdf"].leaf(context.Background(), fileInput(write(t, "x.pdf", "%PDF-1.4\n"))); err == nil || !strings.Contains(err.Error(), "broken xref") {
+	if _, err := formats[".pdf"].leaf(context.Background(), fileInput(write(t, "x.pdf", "%PDF-1.4\n")), Options{}); err == nil || !strings.Contains(err.Error(), "broken xref") {
 		t.Errorf("err = %v", err)
 	}
 }

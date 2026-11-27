@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -30,12 +31,17 @@ type Doc struct {
 // other: "a.zip!/docs/b.tar!/c.txt".
 const MemberSep = "!/"
 
+// Options controls extraction.
+type Options struct {
+	OCR bool // read PDF pages that have no text, such as scans, with OCR
+}
+
 // Extract returns the documents in the file at path. The first is always the file itself
 // (Member ""). Archives (zip, tar) and email messages also yield one document per
 // member or attachment of a supported type, recursively, and gzip and bzip2 compression
 // is undone transparently. The text of an archive is the list of its members' names.
-func Extract(ctx context.Context, path string) []Doc {
-	x := &extraction{ctx: ctx, used: map[string]bool{}}
+func Extract(ctx context.Context, path string, opt Options) []Doc {
+	x := &extraction{ctx: ctx, opt: opt, used: map[string]bool{}}
 	x.extract(fileInput(path), "", 0)
 	if len(x.docs) == 0 || x.docs[0].Member != "" {
 		x.docs = append([]Doc{{}}, x.docs...)
@@ -44,7 +50,7 @@ func Extract(ctx context.Context, path string) []Doc {
 }
 
 // leaf extracts the text of a single document.
-type leaf func(ctx context.Context, in *input) (string, error)
+type leaf func(ctx context.Context, in *input, opt Options) (string, error)
 
 // format says how one of the formats Detect reports is handled.
 type format struct {
@@ -71,7 +77,7 @@ var formats = map[string]format{
 	".ods":   {leaf: builtin(odf), zipDoc: true},
 	".odp":   {leaf: builtin(odf), zipDoc: true},
 	".epub":  {leaf: builtin(epub), zipDoc: true},
-	".pdf":   {leaf: command("pdftotext", "-q", "-enc", "UTF-8", "{}", "-")},
+	".pdf":   {leaf: pdf},
 	".doc":   {leaf: command("antiword", "-w", "0", "{}")},
 	".xls":   {leaf: command("xls2csv", "-q", "0", "{}")},
 	".ppt":   {leaf: command("catppt", "{}")},
@@ -85,7 +91,7 @@ var formats = map[string]format{
 // builtin adapts an extractor that runs in-process and finishes quickly, so it does not
 // need to watch for cancellation.
 func builtin(f func(in *input) (string, error)) leaf {
-	return func(_ context.Context, in *input) (string, error) { return f(in) }
+	return func(_ context.Context, in *input, _ Options) (string, error) { return f(in) }
 }
 
 func textDoc(in *input) (string, error) {
@@ -159,7 +165,7 @@ func decodeUTF16(b []byte, bigEndian bool) string {
 // standard output. An argument "{}" is replaced by the path of the document, which for
 // a member of an archive is a temporary copy.
 func command(name string, args ...string) leaf {
-	return func(ctx context.Context, in *input) (string, error) {
+	return func(ctx context.Context, in *input, _ Options) (string, error) {
 		path, done, err := in.localPath()
 		if err != nil {
 			return "", err
@@ -172,20 +178,24 @@ func command(name string, args ...string) leaf {
 			}
 			argv[i] = a
 		}
-		return run(ctx, name, argv...)
+		return run(ctx, nil, name, argv...)
 	}
 }
 
-// run runs an external tool and returns its standard output, at most maxText bytes of it.
-// The tool is killed when ctx is cancelled, after two minutes, or once it has written
-// maxText bytes, in which case the text written so far is returned.
-func run(ctx context.Context, name string, args ...string) (string, error) {
+// run runs an external tool, with env added to its environment, and returns its standard
+// output, at most maxText bytes of it. The tool is killed when ctx is cancelled, after
+// two minutes, or once it has written maxText bytes, in which case the text written so
+// far is returned.
+func run(ctx context.Context, env []string, name string, args ...string) (string, error) {
 	if _, err := exec.LookPath(name); err != nil {
 		return "", fmt.Errorf("%s is not installed", name)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	detach(cmd)
 	cmd.WaitDelay = time.Second // don't wait on output pipes held open by stray children
 	var out, stderr bytes.Buffer
