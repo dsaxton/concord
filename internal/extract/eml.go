@@ -11,52 +11,67 @@ import (
 	"mime/quotedprintable"
 	"net/mail"
 	"net/textproto"
-	"os"
 	"strings"
 )
 
-// EML extracts the headers and text body of an email message.
-func EML(path string) (string, error) {
-	f, err := os.Open(path)
+// mail adds a document for an email message, holding its headers and text and HTML body
+// parts (including those of attached messages), then the documents in each attachment.
+func (x *extraction) mail(in *input, member string, depth int) {
+	r, err := in.open()
 	if err != nil {
-		return "", err
+		x.docs = append(x.docs, Doc{Member: member, Err: err})
+		return
 	}
-	defer f.Close()
-	br := bufio.NewReader(io.LimitReader(f, maxText))
+	defer r.Close()
+	br := bufio.NewReader(io.LimitReader(r, maxText))
 	if b, _ := br.Peek(len(bomUTF8)); bytes.Equal(b, bomUTF8) {
 		br.Discard(len(bomUTF8))
 	}
-	var sb strings.Builder
-	err = message(br, &sb, 0)
-	return sb.String(), err
+	m := &mailReader{x: x}
+	err = m.message(br, 0)
+	x.docs = append(x.docs, Doc{Member: member, Text: m.text.String(), Err: err})
+	for _, a := range m.attachments {
+		x.extract(&input{name: a.name, data: a.data}, x.child(member, a.name), depth+1)
+	}
 }
 
-const maxMIMEDepth = 10
+type attachment struct {
+	name string
+	data []byte
+}
 
-func message(r io.Reader, sb *strings.Builder, depth int) error {
+type mailReader struct {
+	x           *extraction
+	text        strings.Builder
+	attachments []attachment
+}
+
+var wordDecoder = new(mime.WordDecoder)
+
+func (m *mailReader) message(r io.Reader, depth int) error {
 	msg, err := mail.ReadMessage(r)
 	if err != nil {
 		return err
 	}
-	dec := new(mime.WordDecoder)
 	for _, h := range []string{"From", "To", "Cc", "Subject"} {
 		v := msg.Header.Get(h)
 		if v == "" {
 			continue
 		}
-		if d, err := dec.DecodeHeader(v); err == nil {
+		if d, err := wordDecoder.DecodeHeader(v); err == nil {
 			v = d
 		}
-		sb.WriteString(h + ": " + v + "\n")
+		m.text.WriteString(h + ": " + v + "\n")
 	}
-	sb.WriteByte('\n')
-	return mimePart(textproto.MIMEHeader(msg.Header), msg.Body, sb, depth)
+	m.text.WriteByte('\n')
+	return m.part(textproto.MIMEHeader(msg.Header), msg.Body, depth)
 }
 
-// mimePart writes the text of a MIME part, recursing into multipart and attached
-// messages. Parts that are neither text nor containers are skipped.
-func mimePart(h textproto.MIMEHeader, body io.Reader, sb *strings.Builder, depth int) error {
-	if depth > maxMIMEDepth {
+// part handles one MIME part: multipart containers and attached messages are recursed
+// into, parts with a file name are collected as attachments, and other text and HTML
+// parts are added to the message text.
+func (m *mailReader) part(h textproto.MIMEHeader, body io.Reader, depth int) error {
+	if depth > maxDepth {
 		return nil
 	}
 	mt, params, err := mime.ParseMediaType(h.Get("Content-Type"))
@@ -69,7 +84,7 @@ func mimePart(h textproto.MIMEHeader, body io.Reader, sb *strings.Builder, depth
 	case "quoted-printable":
 		body = quotedprintable.NewReader(body)
 	}
-	switch {
+	switch name := attachmentName(h, params); {
 	case strings.HasPrefix(mt, "multipart/"):
 		mr := multipart.NewReader(body, params["boundary"])
 		for {
@@ -80,19 +95,46 @@ func mimePart(h textproto.MIMEHeader, body io.Reader, sb *strings.Builder, depth
 			if err != nil {
 				return err
 			}
-			if err := mimePart(p.Header, p, sb, depth+1); err != nil {
+			if err := m.part(p.Header, p, depth+1); err != nil {
 				return err
 			}
 		}
 	case mt == "message/rfc822":
-		return message(body, sb, depth+1)
+		return m.message(body, depth+1)
+	case name != "":
+		data, err := m.x.take(body)
+		switch {
+		case errors.Is(err, errSkip):
+			return nil
+		case err != nil:
+			return err
+		}
+		m.attachments = append(m.attachments, attachment{name, data})
+		return nil
 	case mt == "text/html":
-		err = htmlText(body, sb)
+		err = htmlText(body, &m.text)
 	case strings.HasPrefix(mt, "text/"):
 		var b []byte
 		b, err = readCapped(body)
-		sb.WriteString(decode(b))
+		m.text.WriteString(decode(b))
 	}
-	sb.WriteByte('\n')
+	m.text.WriteByte('\n')
 	return err
+}
+
+// attachmentName returns the file name of a MIME part that is an attachment, or "".
+// Parts marked as attachments without a name are called "attachment".
+func attachmentName(h textproto.MIMEHeader, ctParams map[string]string) string {
+	disp, dparams, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
+	name := dparams["filename"]
+	if name == "" {
+		name = ctParams["name"]
+	}
+	if name == "" && disp == "attachment" {
+		name = "attachment"
+	}
+	if d, err := wordDecoder.DecodeHeader(name); err == nil {
+		name = d
+	}
+	return strings.NewReplacer("/", "_", `\`, "_").Replace(name)
 }

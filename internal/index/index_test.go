@@ -102,9 +102,9 @@ func TestUpdateAndSearch(t *testing.T) {
 	if res != (Result{Indexed: 1, Unchanged: 1, Failed: 1}) {
 		t.Errorf("retry with hidden: %+v", res)
 	}
-	docs, failures, err := ix.Stats()
-	if err != nil || docs != 3 || len(failures) != 1 {
-		t.Errorf("stats: %d docs, %v, %v", docs, failures, err)
+	st, err := ix.Stats()
+	if err != nil || st.Files != 3 || st.Docs != 3 || len(st.Failures) != 1 {
+		t.Errorf("stats: %+v, %v", st, err)
 	}
 }
 

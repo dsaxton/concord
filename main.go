@@ -73,9 +73,11 @@ incremental:
     that cannot be read) keep what was indexed for them before
 
 File types are identified by content, not only by extension; see
-'concord help formats'. A file whose text cannot be extracted is still found by
-its name, and is not retried until it changes or -retry is given (for example
-after installing a missing tool). 'concord stats -failed' lists such files.
+'concord help formats'. Documents inside archives and emails are indexed with
+the file that holds them, and re-indexed when it changes. A document whose text
+cannot be extracted is still found by its name, and is not retried until its
+file changes or -retry is given (for example after installing a missing tool).
+'concord stats -failed' lists such documents.
 
 Symbolic links are not followed. Ctrl-C stops the run, keeping the files indexed
 so far and removing nothing.
@@ -121,9 +123,10 @@ var searchCmd = &command{
 	name:    "search",
 	args:    "query...",
 	summary: "list indexed files matching a query",
-	help: `Print the files matching the query, best match first, each followed by a snippet
-of text around the matched words. Matches are highlighted when the output is a
-terminal.
+	help: `Print the documents matching the query, best match first, each followed by a
+snippet of text around the matched words. Matches are highlighted when the output
+is a terminal. A document inside an archive or email is shown after the file
+holding it, separated by "!/": reports.zip!/2024/q3.docx.
 
 Queries:
   quarterly revenue     files containing both words, anywhere in the file
@@ -180,7 +183,7 @@ With -raw, the query uses SQLite FTS5 syntax. Quote it for your shell:
 				return err
 			}
 			for _, h := range hits {
-				fmt.Println(h.Path)
+				fmt.Println(h.Location())
 				if s := strings.Join(strings.Fields(h.Snippet), " "); s != "" {
 					fmt.Println("    " + s)
 				}
@@ -193,14 +196,15 @@ With -raw, the query uses SQLite FTS5 syntax. Quote it for your shell:
 var statsCmd = &command{
 	name:    "stats",
 	summary: "show the index location and size, and files that could not be read",
-	help: `Print the path of the index database, how many files it holds, and how many of
-those could not have their text extracted. Such files are still found by name.
+	help: `Print the path of the index database, how many files it holds (and documents
+inside archives and emails), and how many documents could not have their text
+extracted. Such documents are still found by name.
 `,
 	after: `A failure caused by a missing tool (for example "pdftotext is not installed")
 is fixed by installing it and running 'concord index -retry'.
 `,
 	flags: func(fs *flag.FlagSet) func(*flag.FlagSet, string) error {
-		failed := fs.Bool("failed", false, "also list each failed file with its error")
+		failed := fs.Bool("failed", false, "also list each failed document with its error")
 		return func(fs *flag.FlagSet, db string) error {
 			if fs.NArg() > 0 {
 				return usageError("unexpected arguments: " + strings.Join(fs.Args(), " "))
@@ -210,14 +214,18 @@ is fixed by installing it and running 'concord index -retry'.
 				return err
 			}
 			defer ix.Close()
-			docs, failures, err := ix.Stats()
+			st, err := ix.Stats()
 			if err != nil {
 				return err
 			}
-			fmt.Printf("%s\n%d files indexed, %d failed\n", db, docs, len(failures))
+			fmt.Printf("%s\n%d files indexed", db, st.Files)
+			if inside := st.Docs - st.Files; inside > 0 {
+				fmt.Printf(", plus %d documents inside archives and emails", inside)
+			}
+			fmt.Printf("\n%d failed\n", len(st.Failures))
 			if *failed {
-				for _, f := range failures {
-					fmt.Printf("%s: %s\n", f.Path, f.Error)
+				for _, f := range st.Failures {
+					fmt.Printf("%s: %s\n", f.Location(), f.Error)
 				}
 			}
 			return nil
@@ -243,17 +251,28 @@ const formatsHelp = `Supported formats:
   OpenDocument    .odt .ods .odp
   EPUB            .epub
   RTF             .rtf
-  Email           .eml and extensionless messages (Maildir); text and HTML
-                  parts and attached messages, not other attachments
+  Email           .eml and extensionless messages (Maildir); headers, text
+                  and HTML parts, and attached messages
   PDF             .pdf             needs pdftotext
   Legacy Office   .doc .xls .ppt   need antiword, xls2csv, catppt
+
+Containers:
+  Archives        .zip .tar        each supported file inside is indexed
+  Compression     .gz .bz2         undone first: .tar.gz, .tgz, .pdf.gz, ...
+  Email           attachments are indexed like files in an archive
+
+A document inside a container is shown as container!/path/inside, and nested
+containers are followed (an attachment in an email in a zip). An archive's own
+text is the list of its file names, so files that cannot be read are still found
+by name. Hidden files and __MACOSX folders in archives are ignored. Limits per
+file: 5 levels of nesting, 10,000 members, 64 MiB per member, 1 GiB in total.
 
 File types are identified by content first, so misnamed files and files without
 an extension are handled. The extension decides only when the content does not,
 and a binary file is never read as text because of its extension. Files that
 match no format are indexed as plain text if they look like text and skipped
-otherwise. Archives (zip, tar), mailboxes (mbox) and images are not supported.
-At most 64 MiB of text is indexed per file.
+otherwise. Mailboxes (mbox), 7z, rar and xz files, and images are not supported.
+At most 64 MiB of text is indexed per document.
 
 External tools:
 `

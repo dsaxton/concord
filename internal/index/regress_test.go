@@ -117,7 +117,7 @@ func TestCancelDoesNotRecordFailures(t *testing.T) {
 	if d := time.Since(start); d > 10*time.Second {
 		t.Errorf("cancel waited %v for the tool", d)
 	}
-	if docs, failures, _ := ix.Stats(); docs != 0 || len(failures) != 0 {
-		t.Errorf("interrupted file recorded: %d docs, %v", docs, failures)
+	if st, _ := ix.Stats(); st.Docs != 0 || len(st.Failures) != 0 {
+		t.Errorf("interrupted file recorded: %+v", st)
 	}
 }

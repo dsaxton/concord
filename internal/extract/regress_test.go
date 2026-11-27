@@ -58,7 +58,7 @@ func TestTruncationKeepsUTF8(t *testing.T) {
 	buf.WriteString("café ")
 	buf.Write(bytes.Repeat([]byte("a"), maxText-buf.Len()-1))
 	buf.WriteString("é more text") // the cap falls inside this é
-	got, err := Text(write(t, "big.txt", buf.String()))
+	got, err := textDoc(fileInput(write(t, "big.txt", buf.String())))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestTruncationKeepsUTF8(t *testing.T) {
 
 func TestToolOutputCapped(t *testing.T) {
 	fakeTool(t, "pdftotext", "head -c 100000000 /dev/zero | tr '\\0' 'a'")
-	got, err := PDF(context.Background(), write(t, "x.pdf", "%PDF-1.4\n"))
+	got, err := leaves[".pdf"](context.Background(), fileInput(write(t, "x.pdf", "%PDF-1.4\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,23 +80,23 @@ func TestToolOutputCapped(t *testing.T) {
 
 func TestToolSilentFailureReported(t *testing.T) {
 	fakeTool(t, "catppt", "echo \"$1 is not OLE file or Error\" >&2")
-	ppt := command("catppt")
-	if _, err := ppt(context.Background(), write(t, "x.ppt", "garbage")); err == nil || !strings.Contains(err.Error(), "not OLE file") {
+	ppt := command("catppt", "{}")
+	if _, err := ppt(context.Background(), fileInput(write(t, "x.ppt", "garbage"))); err == nil || !strings.Contains(err.Error(), "not OLE file") {
 		t.Errorf("err = %v", err)
 	}
 }
 
 func TestToolWarningWithTextSucceeds(t *testing.T) {
 	fakeTool(t, "catppt", "echo 'slide text'; echo 'warning: odd record' >&2")
-	ppt := command("catppt")
-	if got, err := ppt(context.Background(), write(t, "x.ppt", "x")); err != nil || !strings.Contains(got, "slide text") {
+	ppt := command("catppt", "{}")
+	if got, err := ppt(context.Background(), fileInput(write(t, "x.ppt", "x"))); err != nil || !strings.Contains(got, "slide text") {
 		t.Errorf("got %q, err = %v", got, err)
 	}
 }
 
 func TestToolErrorReported(t *testing.T) {
 	fakeTool(t, "pdftotext", "echo 'Syntax Error: broken xref' >&2; exit 1")
-	if _, err := PDF(context.Background(), write(t, "x.pdf", "%PDF-1.4\n")); err == nil || !strings.Contains(err.Error(), "broken xref") {
+	if _, err := leaves[".pdf"](context.Background(), fileInput(write(t, "x.pdf", "%PDF-1.4\n"))); err == nil || !strings.Contains(err.Error(), "broken xref") {
 		t.Errorf("err = %v", err)
 	}
 }

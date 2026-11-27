@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -18,31 +17,70 @@ import (
 // external tool.
 const maxText = 64 << 20
 
-// Func extracts the plain text of the file at path.
-type Func func(ctx context.Context, path string) (string, error)
+// Doc is the extracted text of a file, or of one document inside it.
+type Doc struct {
+	// Member locates the document inside the file: "" for the file itself, otherwise the
+	// member's path, with the levels of nested members joined by MemberSep.
+	Member string
+	Text   string
+	Err    error
+}
+
+// MemberSep separates a file from a member inside it, and nested members from each
+// other: "a.zip!/docs/b.tar!/c.txt".
+const MemberSep = "!/"
+
+// Extract returns the documents in the file at path. The first is always the file itself
+// (Member ""). Archives (zip, tar) and email messages also yield one document per
+// member or attachment of a supported type, recursively, and gzip and bzip2 compression
+// is undone transparently. The text of an archive is the list of its members' names.
+func Extract(ctx context.Context, path string) []Doc {
+	x := &extraction{ctx: ctx, used: map[string]bool{}}
+	x.extract(fileInput(path), "", 0)
+	if len(x.docs) == 0 || x.docs[0].Member != "" {
+		x.docs = append([]Doc{{}}, x.docs...)
+	}
+	return x.docs
+}
+
+// leaf extracts the text of a single document.
+type leaf func(ctx context.Context, in *input) (string, error)
+
+// leaves maps each format Detect reports, other than containers, to its extractor.
+var leaves = map[string]leaf{
+	".txt":   builtin(textDoc),
+	".pdf":   command("pdftotext", "-q", "-enc", "UTF-8", "{}", "-"),
+	".html":  builtin(htmlDoc),
+	".htm":   builtin(htmlDoc),
+	".xhtml": builtin(htmlDoc),
+	".docx":  builtin(docx),
+	".docm":  builtin(docx),
+	".xlsx":  builtin(xlsx),
+	".xlsm":  builtin(xlsx),
+	".pptx":  builtin(pptx),
+	".pptm":  builtin(pptx),
+	".odt":   builtin(odf),
+	".ods":   builtin(odf),
+	".odp":   builtin(odf),
+	".epub":  builtin(epub),
+	".rtf":   builtin(rtfDoc),
+	".doc":   command("antiword", "-w", "0", "{}"),
+	".xls":   command("xls2csv", "-q", "0", "{}"),
+	".ppt":   command("catppt", "{}"),
+}
+
+// containers are the formats that hold other documents.
+var containers = map[string]bool{".zip": true, ".tar": true, ".gz": true, ".bz2": true, ".eml": true}
 
 // builtin adapts an extractor that runs in-process and finishes quickly, so it does not
 // need to watch for cancellation.
-func builtin(f func(path string) (string, error)) Func {
-	return func(_ context.Context, path string) (string, error) { return f(path) }
+func builtin(f func(in *input) (string, error)) leaf {
+	return func(_ context.Context, in *input) (string, error) { return f(in) }
 }
 
-// Text reads a plain text file.
-func Text(path string) (string, error) {
-	b, err := readFile(path)
-	if err != nil {
-		return "", err
-	}
-	return decode(b), nil
-}
-
-func readFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return readCapped(f)
+func textDoc(in *input) (string, error) {
+	b, err := in.readAll()
+	return decode(b), err
 }
 
 // readCapped reads up to maxText bytes from r. If the cap cuts a UTF-8 sequence short,
@@ -107,16 +145,24 @@ func decodeUTF16(b []byte, bigEndian bool) string {
 	return string(utf16.Decode(u))
 }
 
-// PDF extracts text with pdftotext from poppler-utils.
-func PDF(ctx context.Context, path string) (string, error) {
-	return run(ctx, "pdftotext", "-q", "-enc", "UTF-8", path, "-")
-}
-
-// command returns an extractor that runs an external tool with args followed by the
-// file path and reads the text from its standard output.
-func command(name string, args ...string) Func {
-	return func(ctx context.Context, path string) (string, error) {
-		return run(ctx, name, append(append([]string(nil), args...), path)...)
+// command returns an extractor that runs an external tool and reads the text from its
+// standard output. An argument "{}" is replaced by the path of the document, which for
+// a member of an archive is a temporary copy.
+func command(name string, args ...string) leaf {
+	return func(ctx context.Context, in *input) (string, error) {
+		path, done, err := in.localPath()
+		if err != nil {
+			return "", err
+		}
+		defer done()
+		argv := make([]string, len(args))
+		for i, a := range args {
+			if a == "{}" {
+				a = path
+			}
+			argv[i] = a
+		}
+		return run(ctx, name, argv...)
 	}
 }
 

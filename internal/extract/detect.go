@@ -1,39 +1,38 @@
 package extract
 
 import (
-	"archive/zip"
 	"bytes"
 	"encoding/binary"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 )
 
-// For returns the extractor for path, or nil if the file is not a supported type.
-func For(path string) Func {
-	return byExt[Detect(path)]
+// Detect returns the format of the file at path as the extension conventionally used for
+// it (".pdf", ".docx", ".zip", ".txt", ...), or "" if the file is not a supported type.
+//
+// The file's content decides first: signatures identify PDF, RTF, gzip, bzip2 and tar,
+// zip containers are told apart by their manifest entries (Office Open XML,
+// OpenDocument, EPUB, or else a plain zip archive), and OLE2 compound files by their
+// stream names (legacy Word, Excel, PowerPoint). Email is recognized by its header block
+// and HTML by its markup. When the content is not conclusive, a supported extension
+// decides, and anything else that looks like text is plain text. Binary files that match
+// nothing are unsupported.
+func Detect(path string) string {
+	return detect(fileInput(path))
 }
 
-// Detect returns the format of the file at path as the extension conventionally used for
-// it (".pdf", ".docx", ".txt", ...), or "" if the file is not a supported type.
-//
-// The file's content decides first: signatures identify PDF and RTF, zip containers are
-// told apart by their manifest entries (Office Open XML, OpenDocument, EPUB), and OLE2
-// compound files by their stream names (legacy Word, Excel, PowerPoint). Email is
-// recognized by its header block and HTML by its markup. When the content is not
-// conclusive, a supported extension decides, and anything else that looks like text is
-// plain text. Binary files that match nothing are unsupported.
-func Detect(path string) string {
-	head := readHead(path, 1024)
+func detect(in *input) string {
+	head := in.head(1024)
 	if len(head) == 0 {
 		return ""
 	}
-	if f := byContent(path, head); f != "" {
+	if f := byContent(in, head); f != "" {
 		return f
 	}
-	if ext := strings.ToLower(filepath.Ext(path)); byExt[ext] != nil && (!textFormats[ext] || isText(head)) {
+	ext := strings.ToLower(filepath.Ext(in.name))
+	if (leaves[ext] != nil || containers[ext]) && (!textFormats[ext] || isText(head)) {
 		return ext
 	}
 	if isText(head) {
@@ -42,55 +41,40 @@ func Detect(path string) string {
 	return ""
 }
 
-var byExt = map[string]Func{
-	".txt":   builtin(Text),
-	".pdf":   PDF,
-	".html":  builtin(HTML),
-	".htm":   builtin(HTML),
-	".xhtml": builtin(HTML),
-	".docx":  builtin(DOCX),
-	".docm":  builtin(DOCX),
-	".xlsx":  builtin(XLSX),
-	".xlsm":  builtin(XLSX),
-	".pptx":  builtin(PPTX),
-	".pptm":  builtin(PPTX),
-	".odt":   builtin(ODF),
-	".ods":   builtin(ODF),
-	".odp":   builtin(ODF),
-	".epub":  builtin(EPUB),
-	".rtf":   builtin(RTF),
-	".eml":   builtin(EML),
-	".doc":   command("antiword", "-w", "0"),
-	".xls":   command("xls2csv", "-q", "0"),
-	".ppt":   command("catppt"),
-}
-
 // textFormats are formats whose extension is trusted only for content that is text.
 var textFormats = map[string]bool{".txt": true, ".html": true, ".htm": true, ".xhtml": true, ".eml": true, ".rtf": true}
 
 var (
-	magicPDF = []byte("%PDF-")
-	magicRTF = []byte(`{\rtf`)
-	magicZip = []byte("PK\x03\x04")
-	magicOLE = []byte("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
+	magicGzip  = []byte("\x1F\x8B")
+	magicBzip2 = []byte("BZh")
+	magicPDF   = []byte("%PDF-")
+	magicRTF   = []byte(`{\rtf`)
+	magicZip   = []byte("PK\x03\x04")
+	magicOLE   = []byte("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
 )
 
-func byContent(path string, head []byte) string {
+func byContent(in *input, head []byte) string {
 	switch {
+	case bytes.HasPrefix(head, magicGzip):
+		return ".gz"
+	case bytes.HasPrefix(head, magicBzip2) && len(head) >= 10 && bytes.Equal(head[4:10], []byte("1AY&SY")):
+		return ".bz2"
+	case isTar(head):
+		return ".tar"
 	case bytes.HasPrefix(head, magicPDF):
 		return ".pdf"
 	case bytes.HasPrefix(head, magicRTF):
 		return ".rtf"
 	case bytes.HasPrefix(head, magicZip):
-		return zipFormat(path)
+		return zipFormat(in)
 	case bytes.HasPrefix(head, magicOLE):
-		return oleFormat(path, head)
+		return oleFormat(in, head)
 	case !isText(head):
 		return ""
 	}
 	text := asUTF8(head)
 	switch {
-	case startsWithField(text) && looksLikeMail(asUTF8(readHead(path, maxMailHeader))):
+	case startsWithField(text) && looksLikeMail(asUTF8(in.head(maxMailHeader))):
 		return ".eml"
 	case strings.HasPrefix(http.DetectContentType(text), "text/html"):
 		return ".html"
@@ -107,29 +91,26 @@ func asUTF8(head []byte) []byte {
 	return []byte(decode(trimPartialRune(head)))
 }
 
-func readHead(path string, n int) []byte {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	buf := make([]byte, n)
-	n, _ = io.ReadFull(f, buf)
-	return buf[:n]
-}
-
 // isText reports whether head looks like text in a common encoding.
 func isText(head []byte) bool {
 	return strings.HasPrefix(http.DetectContentType(head), "text/")
 }
 
-// zipFormat identifies a zip-based document by the entries it contains.
-func zipFormat(path string) string {
-	zr, err := zip.OpenReader(path)
+// zipDocs are the document formats stored as zip files.
+var zipDocs = map[string]bool{
+	".docx": true, ".docm": true, ".xlsx": true, ".xlsm": true, ".pptx": true, ".pptm": true,
+	".odt": true, ".ods": true, ".odp": true, ".epub": true,
+}
+
+// zipFormat identifies a zip-based document by the entries it contains. Without such
+// entries, an extension naming a zip-based document format decides (some producers omit
+// the mimetype entry), and any other zip is a plain archive, ".zip".
+func zipFormat(in *input) string {
+	zr, done, err := in.zip()
 	if err != nil {
 		return ""
 	}
-	defer zr.Close()
+	defer done()
 	for _, f := range zr.File {
 		switch f.Name {
 		case "word/document.xml":
@@ -156,12 +137,15 @@ func zipFormat(path string) string {
 			}
 		}
 	}
-	return ""
+	if zipDocs[strings.ToLower(filepath.Ext(in.name))] {
+		return "" // let the extension decide
+	}
+	return ".zip"
 }
 
 // oleFormat identifies a legacy Office file by the stream names in the first sector of
 // its OLE2 directory, where the main document stream is listed in practice.
-func oleFormat(path string, head []byte) string {
+func oleFormat(in *input, head []byte) string {
 	if len(head) < 512 {
 		return ""
 	}
@@ -171,13 +155,13 @@ func oleFormat(path string, head []byte) string {
 	}
 	size := int64(1) << shift
 	first := int64(binary.LittleEndian.Uint32(head[0x30:]))
-	f, err := os.Open(path)
+	r, _, done, err := in.readerAt()
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer done()
 	dir := make([]byte, size)
-	if _, err := f.ReadAt(dir, (first+1)*size); err != nil {
+	if _, err := r.ReadAt(dir, (first+1)*size); err != nil {
 		return ""
 	}
 	for off := 0; off+128 <= len(dir); off += 128 {

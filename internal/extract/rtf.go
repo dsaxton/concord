@@ -6,9 +6,9 @@ import (
 	"unicode/utf16"
 )
 
-// RTF extracts the text of a Rich Text Format document.
-func RTF(path string) (string, error) {
-	b, err := readFile(path)
+// rtfDoc extracts the text of a Rich Text Format document.
+func rtfDoc(in *input) (string, error) {
+	b, err := in.readAll()
 	if err != nil {
 		return "", err
 	}

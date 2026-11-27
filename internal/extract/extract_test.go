@@ -42,17 +42,17 @@ func writeZip(t *testing.T, name string, entries map[string]string) string {
 	return p
 }
 
-// check extracts path with the extractor For selects and requires each of want in the text.
+// check extracts path and requires each of want in the text of the file itself.
 func check(t *testing.T, path string, want ...string) string {
 	t.Helper()
-	fn := For(path)
-	if fn == nil {
-		t.Fatalf("no extractor for %s", path)
+	if Detect(path) == "" {
+		t.Fatalf("%s: unsupported", path)
 	}
-	got, err := fn(context.Background(), path)
-	if err != nil {
-		t.Fatalf("extract %s: %v", path, err)
+	doc := Extract(context.Background(), path)[0]
+	if doc.Err != nil {
+		t.Fatalf("extract %s: %v", path, doc.Err)
 	}
+	got := doc.Text
 	for _, w := range want {
 		if !strings.Contains(got, w) {
 			t.Errorf("%s: text %q lacks %q", filepath.Base(path), got, w)
@@ -66,7 +66,7 @@ func TestText(t *testing.T) {
 	check(t, write(t, "Makefile", "build:\n\tgo build"), "go build")
 	check(t, write(t, "latin1.txt", "caf\xe9"), "café")
 	check(t, write(t, "utf16.txt", "\xff\xfeh\x00i\x00"), "hi")
-	if For(write(t, "blob", "\x00\x01\x02binary")) != nil {
+	if Detect(write(t, "blob", "\x00\x01\x02binary")) != "" {
 		t.Error("binary file without extension should be unsupported")
 	}
 }

@@ -18,13 +18,21 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// schemaVersion is kept in PRAGMA user_version. An index from an older version is
+// rebuilt empty: it only caches extracted text, so the next update fills it again.
+const schemaVersion = 2
+
+// Each file has a row with member "" and, if it is an archive or email, one row per
+// document inside it. mtime and size are those of the file itself.
 const schema = `
 CREATE TABLE IF NOT EXISTS docs (
-	id    INTEGER PRIMARY KEY,
-	path  TEXT NOT NULL UNIQUE,
-	mtime INTEGER NOT NULL,
-	size  INTEGER NOT NULL,
-	error TEXT
+	id     INTEGER PRIMARY KEY,
+	path   TEXT NOT NULL,
+	member TEXT NOT NULL DEFAULT '',
+	mtime  INTEGER NOT NULL,
+	size   INTEGER NOT NULL,
+	error  TEXT,
+	UNIQUE (path, member)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
 	name, body,
@@ -47,11 +55,31 @@ func Open(path string) (*Index, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	if err := initSchema(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init %s: %w", path, err)
 	}
 	return &Index{db: db}, nil
+}
+
+func initSchema(db *sql.DB) error {
+	var v int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		return err
+	}
+	switch {
+	case v > schemaVersion:
+		return fmt.Errorf("index was created by a newer version of concord")
+	case v < schemaVersion:
+		if _, err := db.Exec(`DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS fts`); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	_, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
+	return err
 }
 
 // Close closes the database.
@@ -63,11 +91,12 @@ type Options struct {
 	MaxSize int64     // skip files larger than this many bytes; 0 means no limit
 	Retry   bool      // re-extract unchanged files whose extraction failed before
 	Workers int       // concurrent extractions; 0 means one per CPU
-	Log     io.Writer // receives one line per failed file; nil discards
+	Log     io.Writer // receives one line per failed document; nil discards
 	Verbose bool      // also log each file as it is indexed
 }
 
-// Result counts what an update did.
+// Result counts what an update did. Failed counts documents, including members of
+// archives and email attachments; the other counts are of files.
 type Result struct {
 	Indexed, Unchanged, Removed, Failed int
 }
@@ -80,13 +109,11 @@ type known struct {
 type job struct {
 	path        string
 	mtime, size int64
-	fn          extract.Func
 }
 
 type extracted struct {
 	job
-	text string
-	err  error
+	docs []extract.Doc // docs[0] is the file itself
 }
 
 // Update brings the index in line with the files under roots: new and modified files are
@@ -125,8 +152,7 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				text, err := j.fn(ctx, j.path)
-				out <- extracted{j, text, err}
+				out <- extracted{j, extract.Extract(ctx, j.path)}
 			}
 		}()
 	}
@@ -168,7 +194,7 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 					unchanged++
 					return nil
 				}
-				if j.fn = extract.For(path); j.fn == nil {
+				if extract.Detect(path) == "" {
 					seen[path] = false // no longer indexable
 					return nil
 				}
@@ -191,10 +217,13 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 		if ctx.Err() != nil {
 			continue // an interrupted extraction is not a failure of the file
 		}
-		if e.err != nil {
-			res.Failed++
-			fmt.Fprintf(opt.Log, "%s: %v\n", e.path, e.err)
-		} else {
+		for _, d := range e.docs {
+			if d.Err != nil {
+				res.Failed++
+				fmt.Fprintf(opt.Log, "%s: %v\n", Location(e.path, d.Member), d.Err)
+			}
+		}
+		if e.docs[0].Err == nil {
 			res.Indexed++
 			if opt.Verbose {
 				fmt.Fprintln(opt.Log, e.path)
@@ -239,24 +268,43 @@ func within(path string, dirs []string) bool {
 	return false
 }
 
-// under returns the indexed files at or below any of roots.
+// Location names a document: the file at path, or a member inside it.
+func Location(path, member string) string {
+	if member == "" {
+		return path
+	}
+	return path + extract.MemberSep + member
+}
+
+// under returns the indexed files at or below any of roots. A file counts as failed if
+// the file itself or any document inside it failed.
 func (ix *Index) under(roots []string) (map[string]known, error) {
 	out := map[string]known{}
 	for _, root := range roots {
 		lo := strings.TrimSuffix(root, string(filepath.Separator)) + string(filepath.Separator)
 		hi := lo[:len(lo)-1] + string(rune(filepath.Separator+1))
-		rows, err := ix.db.Query(
-			`SELECT path, mtime, size, error IS NOT NULL FROM docs WHERE path = ? OR (path >= ? AND path < ?)`,
+		rows, err := ix.db.Query(`
+			SELECT path,
+				max(CASE WHEN member = '' THEN mtime END),
+				max(CASE WHEN member = '' THEN size END),
+				max(error IS NOT NULL)
+			FROM docs WHERE path = ? OR (path >= ? AND path < ?)
+			GROUP BY path`,
 			root, lo, hi)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var path string
+			var mtime, size sql.NullInt64
 			var k known
-			if err := rows.Scan(&path, &k.mtime, &k.size, &k.failed); err != nil {
+			if err := rows.Scan(&path, &mtime, &size, &k.failed); err != nil {
 				rows.Close()
 				return nil, err
+			}
+			k.mtime, k.size = mtime.Int64, size.Int64
+			if !mtime.Valid {
+				k.mtime = -1 // no row for the file itself: extract it again
 			}
 			out[path] = k
 		}
@@ -310,59 +358,82 @@ func (w *writer) commit() error {
 	return err
 }
 
-// put records a file and replaces its indexed text. A failed extraction is recorded with
-// its error and only the file name indexed, so it is not retried until the file changes.
+// put replaces everything indexed for a file with its newly extracted documents. A
+// failed document is recorded with its error and only its name indexed, so it is not
+// retried until the file changes.
 func (w *writer) put(e extracted) error {
 	if err := w.begin(); err != nil {
 		return err
 	}
-	var errText sql.NullString
-	if e.err != nil {
-		errText = sql.NullString{String: e.err.Error(), Valid: true}
-	}
-	var id int64
-	err := w.tx.QueryRow(`
-		INSERT INTO docs (path, mtime, size, error) VALUES (?, ?, ?, ?)
-		ON CONFLICT (path) DO UPDATE SET mtime = excluded.mtime, size = excluded.size, error = excluded.error
-		RETURNING id`, e.path, e.mtime, e.size, errText).Scan(&id)
-	if err != nil {
+	if err := w.delete(e.path); err != nil {
 		return err
 	}
-	if _, err := w.tx.Exec(`DELETE FROM fts WHERE rowid = ?`, id); err != nil {
-		return err
-	}
-	if _, err := w.tx.Exec(`INSERT INTO fts (rowid, name, body) VALUES (?, ?, ?)`,
-		id, filepath.Base(e.path), e.text); err != nil {
-		return err
+	for _, d := range e.docs {
+		var errText sql.NullString
+		if d.Err != nil {
+			errText = sql.NullString{String: d.Err.Error(), Valid: true}
+		}
+		var id int64
+		err := w.tx.QueryRow(`
+			INSERT INTO docs (path, member, mtime, size, error) VALUES (?, ?, ?, ?, ?)
+			RETURNING id`, e.path, d.Member, e.mtime, e.size, errText).Scan(&id)
+		if err != nil {
+			return err
+		}
+		if _, err := w.tx.Exec(`INSERT INTO fts (rowid, name, body) VALUES (?, ?, ?)`,
+			id, docName(e.path, d.Member), d.Text); err != nil {
+			return err
+		}
 	}
 	return w.step()
+}
+
+// docName is the file name of a document: the base name of the file, or of the
+// innermost member.
+func docName(path, member string) string {
+	if member == "" {
+		return filepath.Base(path)
+	}
+	if i := strings.LastIndex(member, extract.MemberSep); i >= 0 {
+		member = member[i+len(extract.MemberSep):]
+	}
+	return member[strings.LastIndex(member, "/")+1:]
 }
 
 func (w *writer) remove(path string) error {
 	if err := w.begin(); err != nil {
 		return err
 	}
-	var id int64
-	if err := w.tx.QueryRow(`DELETE FROM docs WHERE path = ? RETURNING id`, path).Scan(&id); err != nil {
-		return err
-	}
-	if _, err := w.tx.Exec(`DELETE FROM fts WHERE rowid = ?`, id); err != nil {
+	if err := w.delete(path); err != nil {
 		return err
 	}
 	return w.step()
 }
 
-// Hit is one search result.
+// delete removes a file and the documents inside it.
+func (w *writer) delete(path string) error {
+	if _, err := w.tx.Exec(`DELETE FROM fts WHERE rowid IN (SELECT id FROM docs WHERE path = ?)`, path); err != nil {
+		return err
+	}
+	_, err := w.tx.Exec(`DELETE FROM docs WHERE path = ?`, path)
+	return err
+}
+
+// Hit is one search result: a file, or a document inside one.
 type Hit struct {
 	Path    string
+	Member  string
 	Snippet string
 }
+
+// Location names the matching document.
+func (h Hit) Location() string { return Location(h.Path, h.Member) }
 
 // Search returns up to limit files matching the FTS5 query q, best first. Matched terms in
 // snippets are wrapped in open and close.
 func (ix *Index) Search(q string, limit int, open, close string) ([]Hit, error) {
 	rows, err := ix.db.Query(`
-		SELECT d.path, snippet(fts, 1, ?, ?, '…', 24)
+		SELECT d.path, d.member, snippet(fts, 1, ?, ?, '…', 24)
 		FROM fts JOIN docs d ON d.id = fts.rowid
 		WHERE fts MATCH ?
 		ORDER BY bm25(fts, 5.0, 1.0)
@@ -374,7 +445,7 @@ func (ix *Index) Search(q string, limit int, open, close string) ([]Hit, error) 
 	var hits []Hit
 	for rows.Next() {
 		var h Hit
-		if err := rows.Scan(&h.Path, &h.Snippet); err != nil {
+		if err := rows.Scan(&h.Path, &h.Member, &h.Snippet); err != nil {
 			return nil, err
 		}
 		hits = append(hits, h)
@@ -400,27 +471,38 @@ func Query(text string) string {
 	return strings.Join(terms, " ")
 }
 
-// Failure is a file whose text could not be extracted.
+// Failure is a document whose text could not be extracted.
 type Failure struct {
-	Path, Error string
+	Path, Member, Error string
 }
 
-// Stats reports the number of indexed files and the files that failed extraction.
-func (ix *Index) Stats() (docs int, failures []Failure, err error) {
-	if err := ix.db.QueryRow(`SELECT count(*) FROM docs`).Scan(&docs); err != nil {
-		return 0, nil, err
+// Location names the failed document.
+func (f Failure) Location() string { return Location(f.Path, f.Member) }
+
+// Stats describes the contents of the index.
+type Stats struct {
+	Files    int // files indexed
+	Docs     int // documents indexed: files plus the members of archives and emails
+	Failures []Failure
+}
+
+// Stats reports what the index holds and which documents failed extraction.
+func (ix *Index) Stats() (Stats, error) {
+	var st Stats
+	if err := ix.db.QueryRow(`SELECT count(DISTINCT path), count(*) FROM docs`).Scan(&st.Files, &st.Docs); err != nil {
+		return st, err
 	}
-	rows, err := ix.db.Query(`SELECT path, error FROM docs WHERE error IS NOT NULL ORDER BY path`)
+	rows, err := ix.db.Query(`SELECT path, member, error FROM docs WHERE error IS NOT NULL ORDER BY path, member`)
 	if err != nil {
-		return 0, nil, err
+		return st, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var f Failure
-		if err := rows.Scan(&f.Path, &f.Error); err != nil {
-			return 0, nil, err
+		if err := rows.Scan(&f.Path, &f.Member, &f.Error); err != nil {
+			return st, err
 		}
-		failures = append(failures, f)
+		st.Failures = append(st.Failures, f)
 	}
-	return docs, failures, rows.Err()
+	return st, rows.Err()
 }

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -16,9 +15,9 @@ import (
 	"golang.org/x/net/html"
 )
 
-// HTML extracts the visible text of an HTML file.
-func HTML(path string) (string, error) {
-	f, err := os.Open(path)
+// htmlDoc extracts the visible text of an HTML document.
+func htmlDoc(in *input) (string, error) {
+	f, err := in.open()
 	if err != nil {
 		return "", err
 	}
@@ -109,14 +108,14 @@ func xmlText(r io.Reader, sb *strings.Builder, text map[string]bool, seps map[st
 
 // zipText runs each on every entry of the zip archive at path whose name matches,
 // in natural order (slide2 before slide10).
-func zipText(path string, match *regexp.Regexp, each func(io.Reader, *strings.Builder) error) (string, error) {
-	zr, err := zip.OpenReader(path)
+func zipText(in *input, match *regexp.Regexp, each func(io.Reader, *strings.Builder) error) (string, error) {
+	zr, done, err := in.zip()
 	if err != nil {
 		return "", err
 	}
-	defer zr.Close()
+	defer done()
 	var sb strings.Builder
-	for _, f := range entries(&zr.Reader, match) {
+	for _, f := range entries(zr, match) {
 		if err := withEntry(f, func(r io.Reader) error { return each(r, &sb) }); err != nil {
 			return "", fmt.Errorf("%s: %w", f.Name, err)
 		}
@@ -166,47 +165,47 @@ var (
 	}
 )
 
-// DOCX extracts the text of a Word document, including headers, footers and notes.
-func DOCX(path string) (string, error) {
-	return zipText(path, docxParts, func(r io.Reader, sb *strings.Builder) error {
+// docx extracts the text of a Word document, including headers, footers and notes.
+func docx(in *input) (string, error) {
+	return zipText(in, docxParts, func(r io.Reader, sb *strings.Builder) error {
 		return xmlText(r, sb, ooxmlText, docxSeps)
 	})
 }
 
-// PPTX extracts the text of a PowerPoint presentation's slides and speaker notes.
-func PPTX(path string) (string, error) {
-	return zipText(path, pptxParts, func(r io.Reader, sb *strings.Builder) error {
+// pptx extracts the text of a PowerPoint presentation's slides and speaker notes.
+func pptx(in *input) (string, error) {
+	return zipText(in, pptxParts, func(r io.Reader, sb *strings.Builder) error {
 		return xmlText(r, sb, ooxmlText, pptxSeps)
 	})
 }
 
-// ODF extracts the text of an OpenDocument text, spreadsheet or presentation file.
-func ODF(path string) (string, error) {
-	return zipText(path, odfParts, func(r io.Reader, sb *strings.Builder) error {
+// odf extracts the text of an OpenDocument text, spreadsheet or presentation file.
+func odf(in *input) (string, error) {
+	return zipText(in, odfParts, func(r io.Reader, sb *strings.Builder) error {
 		return xmlText(r, sb, nil, odfSeps)
 	})
 }
 
-// EPUB extracts the text of an EPUB book's HTML content.
-func EPUB(path string) (string, error) {
-	return zipText(path, epubParts, htmlText)
+// epub extracts the text of an EPUB book's HTML content.
+func epub(in *input) (string, error) {
+	return zipText(in, epubParts, htmlText)
 }
 
 var xlsxSheets = regexp.MustCompile(`^xl/worksheets/sheet\d+\.xml$`)
 
-// XLSX extracts the cell values of every sheet in an Excel workbook, one row per line.
-func XLSX(path string) (string, error) {
-	zr, err := zip.OpenReader(path)
+// xlsx extracts the cell values of every sheet in an Excel workbook, one row per line.
+func xlsx(in *input) (string, error) {
+	zr, done, err := in.zip()
 	if err != nil {
 		return "", err
 	}
-	defer zr.Close()
-	shared, err := sharedStrings(&zr.Reader)
+	defer done()
+	shared, err := sharedStrings(zr)
 	if err != nil {
 		return "", fmt.Errorf("shared strings: %w", err)
 	}
 	var sb strings.Builder
-	for _, f := range entries(&zr.Reader, xlsxSheets) {
+	for _, f := range entries(zr, xlsxSheets) {
 		if err := withEntry(f, func(r io.Reader) error { return sheetText(r, shared, &sb) }); err != nil {
 			return "", fmt.Errorf("%s: %w", f.Name, err)
 		}

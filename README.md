@@ -66,15 +66,37 @@ The index is stored at `$CONCORD_DB`, defaulting to `$XDG_DATA_HOME/concord/inde
 | OpenDocument | `.odt .ods .odp` | built in |
 | EPUB | `.epub` | built in |
 | RTF | `.rtf` | built in |
-| Email | `.eml` | built in (headers, text and HTML parts, attached messages) |
+| Email | `.eml`, Maildir files | built in (headers, text and HTML parts, attached messages) |
 | Legacy Office | `.doc .xls .ppt` | `antiword`, `xls2csv`, `catppt` |
+
+## Archives and attachments
+
+Zip and tar archives are opened and every supported file inside is indexed as its own
+result, shown after the archive with `!/`. gzip and bzip2 compression is undone first, so
+`.tar.gz`, `.tgz`, `.tar.bz2` and single compressed documents such as `report.pdf.gz`
+work too. Email attachments are indexed the same way, and nesting is followed:
+
+```
+reports.zip!/2024/q3.docx
+backup.tar.gz!/notes/plan.md
+1700000000.M1.host:2,S!/invoice.pdf
+bundle.zip!/old/inner.zip!/budget.txt
+```
+
+An archive's own text is the list of its file names, so files inside that cannot be read
+(images, unknown types) are still found by name. Members are re-indexed whenever the
+archive changes and removed with it. Hidden files and `__MACOSX` folders inside archives
+are ignored. Limits per file guard against archive bombs: 5 levels of nesting, 10,000
+members, 64 MiB per member and 1 GiB in total.
 
 File types are identified by content, so misnamed files and files without an extension
 (such as Maildir messages) are handled:
 
 - PDF and RTF by their signatures.
+- gzip, bzip2 and tar by their signatures.
 - Zip containers by what they hold: `word/`, `xl/` or `ppt/` parts for Office Open XML, and
-  the `mimetype` entry for OpenDocument and EPUB. Other zips are skipped.
+  the `mimetype` entry for OpenDocument and EPUB. Without those, a document extension
+  (`.docx`, `.odt`, …) decides, and any other zip is an archive.
 - OLE2 compound files by their main stream (`WordDocument`, `Workbook`,
   `PowerPoint Document`). Other OLE2 files (MSI, Outlook `.msg`) are skipped.
 - Email by a header block with `From` and other common mail fields.
@@ -83,9 +105,10 @@ File types are identified by content, so misnamed files and files without an ext
 When the content is inconclusive, a supported extension decides, except that text formats
 (`.txt`, `.html`, `.eml`, …) are never trusted for binary content. Anything else that looks
 like text is indexed as plain text; other binary files are skipped.
-A file whose extraction fails is still findable by name; `stats -failed` lists the errors.
+A document whose extraction fails is still findable by name; `stats -failed` lists the
+errors.
 
 ## Not supported
 
-Symlinks are not followed. Archives (zip, tar) and mailboxes (mbox, Maildir) are not
-unpacked, images are not OCRed, and there is no GUI or filesystem watcher.
+Symlinks are not followed. 7z, rar and xz files and mbox mailboxes are not unpacked,
+images are not OCRed, and there is no GUI or filesystem watcher.

@@ -50,8 +50,8 @@ func TestDetect(t *testing.T) {
 		{"epub by mimetype", ".epub", func(t *testing.T) string {
 			return writeZip(t, "book", map[string]string{"mimetype": "application/epub+zip"})
 		}},
-		{"plain zip", "", func(t *testing.T) string { return writeZip(t, "a.zip", map[string]string{"a.txt": "x"}) }},
-		{"plain zip named .docx falls back to extension", ".docx", func(t *testing.T) string {
+		{"plain zip", ".zip", func(t *testing.T) string { return writeZip(t, "a.zip", map[string]string{"a.txt": "x"}) }},
+		{"zip without markers named .docx falls back to extension", ".docx", func(t *testing.T) string {
 			return writeZip(t, "a.docx", map[string]string{"a.txt": "x"})
 		}},
 		{"legacy word without extension", ".doc", func(t *testing.T) string { return write(t, "old", oleFile("WordDocument")) }},
