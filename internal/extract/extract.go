@@ -7,10 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -22,57 +20,6 @@ const maxText = 64 << 20
 
 // Func extracts the plain text of the file at path.
 type Func func(path string) (string, error)
-
-var byExt = map[string]Func{
-	".pdf":   PDF,
-	".html":  HTML,
-	".htm":   HTML,
-	".xhtml": HTML,
-	".docx":  DOCX,
-	".docm":  DOCX,
-	".xlsx":  XLSX,
-	".xlsm":  XLSX,
-	".pptx":  PPTX,
-	".pptm":  PPTX,
-	".odt":   ODF,
-	".ods":   ODF,
-	".odp":   ODF,
-	".epub":  EPUB,
-	".rtf":   RTF,
-	".eml":   EML,
-	".doc":   command("antiword", "-w", "0"),
-	".xls":   command("xls2csv", "-q", "0"),
-	".ppt":   command("catppt"),
-}
-
-// For returns the extractor for path, or nil if the file is not a supported type.
-// Files with an unknown extension are sniffed and treated as text if they look like text.
-func For(path string) Func {
-	if f, ok := byExt[strings.ToLower(filepath.Ext(path))]; ok {
-		return f
-	}
-	switch ct := sniff(path); {
-	case strings.HasPrefix(ct, "text/html"):
-		return HTML
-	case strings.HasPrefix(ct, "text/"):
-		return Text
-	}
-	return nil
-}
-
-func sniff(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	buf := make([]byte, 512)
-	n, _ := io.ReadFull(f, buf)
-	if n == 0 {
-		return ""
-	}
-	return http.DetectContentType(buf[:n])
-}
 
 // Text reads a plain text file.
 func Text(path string) (string, error) {

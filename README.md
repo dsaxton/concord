@@ -50,9 +50,9 @@ The index is stored at `$CONCORD_DB`, defaulting to `$XDG_DATA_HOME/concord/inde
 
 ## Formats
 
-| format | extensions | how |
+| format | usual extensions | how |
 | --- | --- | --- |
-| Plain text, source code, CSV, JSON, … | any (content-sniffed) | built in; UTF-8, UTF-16 with BOM, Latin-1 |
+| Plain text, source code, CSV, JSON, … | any | built in; UTF-8, UTF-16 with BOM, Latin-1 |
 | HTML | `.html .htm .xhtml` | built in |
 | PDF | `.pdf` | `pdftotext` |
 | Word | `.docx .docm` | built in (body, headers, footers, notes) |
@@ -64,7 +64,20 @@ The index is stored at `$CONCORD_DB`, defaulting to `$XDG_DATA_HOME/concord/inde
 | Email | `.eml` | built in (headers, text and HTML parts, attached messages) |
 | Legacy Office | `.doc .xls .ppt` | `antiword`, `xls2csv`, `catppt` |
 
-Files with an unknown extension are indexed as text when their content looks like text.
+File types are identified by content, so misnamed files and files without an extension
+(such as Maildir messages) are handled:
+
+- PDF and RTF by their signatures.
+- Zip containers by what they hold: `word/`, `xl/` or `ppt/` parts for Office Open XML, and
+  the `mimetype` entry for OpenDocument and EPUB. Other zips are skipped.
+- OLE2 compound files by their main stream (`WordDocument`, `Workbook`,
+  `PowerPoint Document`). Other OLE2 files (MSI, Outlook `.msg`) are skipped.
+- Email by a header block with `From` and other common mail fields.
+- HTML by its markup.
+
+When the content is inconclusive, a supported extension decides, except that text formats
+(`.txt`, `.html`, `.eml`, …) are never trusted for binary content. Anything else that looks
+like text is indexed as plain text; other binary files are skipped.
 A file whose extraction fails is still findable by name; `stats -failed` lists the errors.
 
 ## Not supported
