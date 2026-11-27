@@ -30,7 +30,7 @@ type command struct {
 	flags func(fs *flag.FlagSet) (run func(db string) error)
 }
 
-var commands = []*command{indexCmd, searchCmd, statsCmd}
+var commands = []*command{indexCmd, searchCmd, statsCmd, forgetCmd}
 
 const mainHelp = `concord indexes the text of local documents so they can be searched quickly.
 
@@ -74,6 +74,11 @@ incremental:
     can be refreshed on different schedules
   - files skipped on this run (hidden, larger than -max-size, or in a directory
     that cannot be read) keep what was indexed for them before
+  - a file moved or renamed along with its folder keeps its indexed text instead
+    of being extracted again: a new file is taken to be an indexed file that no
+    longer exists, anywhere in the index, if its name, size and modification
+    time are the same. Use 'concord forget' for the old path of a folder that
+    was moved outside the paths you index.
 
 File types are identified by content, not only by extension; see
 'concord help formats'. Documents inside archives and emails are indexed with
@@ -127,8 +132,8 @@ so far and removing nothing.
 				Log:     os.Stderr,
 				Verbose: *verbose,
 			})
-			fmt.Printf("%d indexed, %d unchanged, %d removed, %d failed\n",
-				res.Indexed, res.Unchanged, res.Removed, res.Failed)
+			fmt.Printf("%d indexed, %d moved, %d unchanged, %d removed, %d failed\n",
+				res.Indexed, res.Moved, res.Unchanged, res.Removed, res.Failed)
 			return err
 		}
 	},
@@ -244,6 +249,38 @@ pages that have no text by running 'concord index -ocr -retry'.
 					fmt.Printf("%s: %s\n", f.Location(), f.Error)
 				}
 			}
+			return nil
+		}
+	},
+}
+
+var forgetCmd = &command{
+	name:    "forget",
+	args:    "path...",
+	summary: "remove a file or folder from the index",
+	help: `Remove everything indexed at or below each path, whether or not it still
+exists: a folder that was deleted or moved outside the paths you index, or one
+you no longer want to search. The files themselves are not touched.
+`,
+	after: `Examples:
+  concord forget ~/old-notes
+  concord forget /media/usb/archive       a drive that is no longer used
+`,
+	flags: func(fs *flag.FlagSet) func(db string) error {
+		return func(db string) error {
+			if fs.NArg() == 0 {
+				return usageError("no paths given")
+			}
+			ix, err := index.Open(db)
+			if err != nil {
+				return err
+			}
+			defer ix.Close()
+			n, err := ix.Forget(fs.Args())
+			if err != nil {
+				return err
+			}
+			fmt.Printf("%d removed\n", n)
 			return nil
 		}
 	},

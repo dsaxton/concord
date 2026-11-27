@@ -4,6 +4,7 @@ package index
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -112,7 +113,7 @@ type Options struct {
 // Result counts what an update did. Failed counts documents, including members of
 // archives and email attachments; the other counts are of files.
 type Result struct {
-	Indexed, Unchanged, Removed, Failed int
+	Indexed, Moved, Unchanged, Removed, Failed int
 }
 
 type known struct {
@@ -123,6 +124,15 @@ type known struct {
 type job struct {
 	path        string
 	mtime, size int64
+	from        string // the indexed file this one was moved from, if any
+	reuse       bool   // keep the documents indexed for from instead of extracting
+}
+
+// stamp is what a file keeps when it or its folder is moved or renamed: its name, size
+// and modification time.
+type stamp struct {
+	name        string
+	size, mtime int64
 }
 
 type extracted struct {
@@ -133,7 +143,9 @@ type extracted struct {
 // Update brings the index in line with the files under roots: new and modified files are
 // extracted and indexed, and indexed files under roots that no longer exist are removed.
 // Files that exist but are skipped (hidden, too large, or in a directory that cannot be
-// read) keep whatever was indexed for them before.
+// read) keep whatever was indexed for them before. A new file with the name, size and
+// modification time of an indexed file that no longer exists, anywhere in the index, is
+// taken to have moved: it keeps that file's documents instead of being extracted again.
 // If ctx is cancelled, work done so far is kept and nothing is removed.
 func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Result, error) {
 	var res Result
@@ -156,6 +168,26 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 	prev, err := ix.under(roots)
 	if err != nil {
 		return res, err
+	}
+	all := map[string]known{}
+	if err := ix.scan(all, ""); err != nil {
+		return res, err
+	}
+	byStamp := map[stamp][]string{}
+	for p, k := range all {
+		s := stamp{filepath.Base(p), k.size, k.mtime}
+		byStamp[s] = append(byStamp[s], p)
+	}
+	claimed := map[string]bool{} // indexed files found to have moved
+	// origin returns the indexed file that the new file j was moved from, if any.
+	origin := func(j job) (string, known) {
+		for _, p := range byStamp[stamp{filepath.Base(j.path), j.size, j.mtime}] {
+			if _, err := os.Lstat(p); !claimed[p] && errors.Is(err, fs.ErrNotExist) {
+				claimed[p] = true
+				return p, all[p]
+			}
+		}
+		return "", known{}
 	}
 
 	jobs := make(chan job)
@@ -204,9 +236,22 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 					return nil
 				}
 				j := job{path: path, mtime: info.ModTime().UnixNano(), size: info.Size()}
-				if p, ok := prev[path]; ok && p.mtime == j.mtime && p.size == j.size && !(p.failed && opt.Retry) {
+				p, ok := prev[path]
+				if ok && p.mtime == j.mtime && p.size == j.size && !(p.failed && opt.Retry) {
 					unchanged++
 					return nil
+				}
+				if !ok {
+					var from known
+					if j.from, from = origin(j); j.from != "" && !(from.failed && opt.Retry) {
+						j.reuse = true
+						select {
+						case out <- extracted{job: j}:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+						return nil
+					}
 				}
 				if extract.Detect(path) == "" {
 					seen[path] = false // no longer indexable
@@ -227,9 +272,23 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 
 	w := &writer{db: ix.db}
 	var dbErr error
+	moved := map[string]bool{} // old paths of moved files
 	for e := range out {
 		if ctx.Err() != nil {
 			continue // an interrupted extraction is not a failure of the file
+		}
+		if e.from != "" {
+			moved[e.from] = true
+		}
+		if e.reuse {
+			res.Moved++
+			if opt.Verbose {
+				fmt.Fprintf(opt.Log, "%s (moved from %s)\n", e.path, e.from)
+			}
+			if dbErr == nil {
+				dbErr = w.move(e.from, e.path)
+			}
+			continue
 		}
 		for _, d := range e.docs {
 			if d.Err != nil {
@@ -253,7 +312,7 @@ func (ix *Index) Update(ctx context.Context, roots []string, opt Options) (Resul
 	}
 	if walkErr == nil && dbErr == nil {
 		for path := range prev {
-			if seen[path] || within(path, keep) {
+			if seen[path] || moved[path] || within(path, keep) {
 				continue
 			}
 			if dbErr = w.remove(path); dbErr != nil {
@@ -290,8 +349,7 @@ func Location(path, member string) string {
 	return path + extract.MemberSep + member
 }
 
-// under returns the indexed files at or below any of roots. A file counts as failed if
-// the file itself or any document inside it failed.
+// under returns the indexed files at or below any of roots.
 func (ix *Index) under(roots []string) (map[string]known, error) {
 	out := map[string]known{}
 	for _, root := range roots {
@@ -300,37 +358,65 @@ func (ix *Index) under(roots []string) (map[string]known, error) {
 		// UNIQUE (path, member) index.
 		lo := strings.TrimSuffix(root, string(filepath.Separator)) + string(filepath.Separator)
 		hi := lo[:len(lo)-1] + string(rune(filepath.Separator+1))
-		rows, err := ix.db.Query(`
-			SELECT path,
-				max(CASE WHEN member = '' THEN mtime END),
-				max(CASE WHEN member = '' THEN size END),
-				max(error IS NOT NULL)
-			FROM docs WHERE path = ? OR (path >= ? AND path < ?)
-			GROUP BY path`,
-			root, lo, hi)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var path string
-			var mtime, size sql.NullInt64
-			var k known
-			if err := rows.Scan(&path, &mtime, &size, &k.failed); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			k.mtime, k.size = mtime.Int64, size.Int64
-			if !mtime.Valid {
-				k.mtime = -1 // no row for the file itself: extract it again
-			}
-			out[path] = k
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+		if err := ix.scan(out, `WHERE path = ? OR (path >= ? AND path < ?)`, root, lo, hi); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
+}
+
+// scan adds the indexed files that where selects to out. A file counts as failed if the
+// file itself or any document inside it failed.
+func (ix *Index) scan(out map[string]known, where string, args ...any) error {
+	rows, err := ix.db.Query(`
+		SELECT path,
+			max(CASE WHEN member = '' THEN mtime END),
+			max(CASE WHEN member = '' THEN size END),
+			max(error IS NOT NULL)
+		FROM docs `+where+` GROUP BY path`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var path string
+		var mtime, size sql.NullInt64
+		var k known
+		if err := rows.Scan(&path, &mtime, &size, &k.failed); err != nil {
+			return err
+		}
+		k.mtime, k.size = mtime.Int64, size.Int64
+		if !mtime.Valid {
+			k.mtime = -1 // no row for the file itself: extract it again
+		}
+		out[path] = k
+	}
+	return rows.Err()
+}
+
+// Forget removes everything indexed at or below each of paths, whether or not they still
+// exist, and returns how many files it removed.
+func (ix *Index) Forget(paths []string) (int, error) {
+	roots := make([]string, len(paths))
+	for i, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return 0, err
+		}
+		roots[i] = abs
+	}
+	files, err := ix.under(roots)
+	if err != nil {
+		return 0, err
+	}
+	w := &writer{db: ix.db}
+	for p := range files {
+		if err := w.remove(p); err != nil {
+			w.rollback()
+			return 0, err
+		}
+	}
+	return len(files), w.commit()
 }
 
 // writer applies changes in batched transactions.
@@ -375,7 +461,8 @@ func (w *writer) commit() error {
 	return err
 }
 
-// put replaces everything indexed for a file with its newly extracted documents. A
+// put replaces everything indexed for a file, and for the file it was moved from, with its
+// newly extracted documents. A
 // failed document is recorded with its error and indexed with its name and whatever
 // text was extracted, so it is not retried until the file changes or -retry is given.
 func (w *writer) put(e extracted) error {
@@ -384,6 +471,11 @@ func (w *writer) put(e extracted) error {
 	}
 	if err := w.delete(e.path); err != nil {
 		return err
+	}
+	if e.from != "" {
+		if err := w.delete(e.from); err != nil {
+			return err
+		}
 	}
 	for _, d := range e.docs {
 		var errText sql.NullString
@@ -415,6 +507,18 @@ func docName(path, member string) string {
 		member = member[i+len(extract.MemberSep):]
 	}
 	return member[strings.LastIndex(member, "/")+1:]
+}
+
+// move gives the documents indexed for the file at from to the file at to, which has the
+// same name, so the indexed names stay right.
+func (w *writer) move(from, to string) error {
+	if err := w.begin(); err != nil {
+		return err
+	}
+	if _, err := w.tx.Exec(`UPDATE docs SET path = ? WHERE path = ?`, to, from); err != nil {
+		return err
+	}
+	return w.step()
 }
 
 func (w *writer) remove(path string) error {

@@ -257,3 +257,135 @@ func TestOpenPathWithURISyntax(t *testing.T) {
 		t.Errorf("journal_mode = %q, %v; want wal", mode, err)
 	}
 }
+
+// fakePdftotext puts a pdftotext first on PATH that prints text for any PDF, so a test can
+// tell text that was extracted again from text that was kept.
+func fakePdftotext(t *testing.T, text string) {
+	t.Helper()
+	tools := t.TempDir()
+	os.WriteFile(filepath.Join(tools, "pdftotext"), []byte("#!/bin/sh\necho '"+text+"'\n"), 0o755)
+	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func update(t *testing.T, ix *Index, opt Options, roots ...string) Result {
+	t.Helper()
+	res, err := ix.Update(context.Background(), roots, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// hitPaths returns the full paths of the documents matching q.
+func hitPaths(t *testing.T, ix *Index, q string) []string {
+	t.Helper()
+	hits, err := ix.Search(Query(q), 10, "", "")
+	if err != nil {
+		t.Fatalf("search %q: %v", q, err)
+	}
+	var out []string
+	for _, h := range hits {
+		out = append(out, h.Location())
+	}
+	return out
+}
+
+func TestRenamedFolderKeepsText(t *testing.T) {
+	home := t.TempDir()
+	old, renamed := filepath.Join(home, "drive"), filepath.Join(home, "drive-2")
+	mk(t, old, "scans/a.pdf", "%PDF-1.4\n")
+	mk(t, old, "b.txt", "plain words")
+	ix := open(t)
+	fakePdftotext(t, "first extraction")
+	update(t, ix, Options{}, old)
+
+	if err := os.Rename(old, renamed); err != nil {
+		t.Fatal(err)
+	}
+	fakePdftotext(t, "second extraction")
+	if res := update(t, ix, Options{}, renamed); res != (Result{Moved: 2}) {
+		t.Errorf("update after rename: %+v, want both files moved", res)
+	}
+	if got := hitPaths(t, ix, "first"); len(got) != 1 || got[0] != filepath.Join(renamed, "scans/a.pdf") {
+		t.Errorf("kept text found at %v", got)
+	}
+	if got := hitPaths(t, ix, "second"); len(got) != 0 {
+		t.Errorf("moved file extracted again: %v", got)
+	}
+	if got := hitPaths(t, ix, "plain"); len(got) != 1 || got[0] != filepath.Join(renamed, "b.txt") {
+		t.Errorf("old path still indexed: %v", got)
+	}
+}
+
+func TestMoveWithinRoot(t *testing.T) {
+	dir := t.TempDir()
+	mk(t, dir, "a/x.txt", "kept words")
+	mk(t, dir, "y.txt", "other")
+	ix := open(t)
+	update(t, ix, Options{}, dir)
+	os.Rename(filepath.Join(dir, "a"), filepath.Join(dir, "b"))
+	if res := update(t, ix, Options{}, dir); res != (Result{Moved: 1, Unchanged: 1}) {
+		t.Errorf("update: %+v", res)
+	}
+	if got := hitPaths(t, ix, "kept"); len(got) != 1 || got[0] != filepath.Join(dir, "b/x.txt") {
+		t.Errorf("kept: %v", got)
+	}
+}
+
+func TestCopyIsExtracted(t *testing.T) {
+	dir := t.TempDir()
+	mk(t, dir, "a/x.txt", "copied words")
+	ix := open(t)
+	update(t, ix, Options{}, dir)
+	src := filepath.Join(dir, "a/x.txt")
+	info, _ := os.Stat(src)
+	mk(t, dir, "b/x.txt", "copied words")
+	os.Chtimes(filepath.Join(dir, "b/x.txt"), info.ModTime(), info.ModTime()) // as cp -p
+	if res := update(t, ix, Options{}, dir); res != (Result{Indexed: 1, Unchanged: 1}) {
+		t.Errorf("update: %+v, want the copy extracted", res)
+	}
+	if got := hitPaths(t, ix, "copied"); len(got) != 2 {
+		t.Errorf("copied: %v, want original and copy", got)
+	}
+}
+
+func TestMovedFailedFileRetried(t *testing.T) {
+	dir := t.TempDir()
+	mk(t, dir, "a/broken.docx", "not a zip file")
+	ix := open(t)
+	update(t, ix, Options{}, dir)
+	os.Rename(filepath.Join(dir, "a"), filepath.Join(dir, "b"))
+	if res := update(t, ix, Options{Retry: true}, dir); res != (Result{Failed: 1}) {
+		t.Errorf("update: %+v, want the failed file extracted again", res)
+	}
+	st, err := ix.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Failures) != 1 || st.Failures[0].Path != filepath.Join(dir, "b/broken.docx") {
+		t.Errorf("failures: %+v", st.Failures)
+	}
+}
+
+func TestForget(t *testing.T) {
+	dir := t.TempDir()
+	mk(t, dir, "a/x.txt", "alpha")
+	mk(t, dir, "ab/y.txt", "alpha")
+	mk(t, dir, "z.txt", "alpha")
+	ix := open(t)
+	update(t, ix, Options{}, dir)
+
+	if n, err := ix.Forget([]string{filepath.Join(dir, "a")}); err != nil || n != 1 {
+		t.Errorf("forget a: %d, %v; want 1 file", n, err)
+	}
+	if got := paths(t, ix, "alpha"); len(got) != 2 {
+		t.Errorf("after forget a: %v, want y.txt and z.txt", got)
+	}
+	os.RemoveAll(dir)
+	if n, err := ix.Forget([]string{dir + string(filepath.Separator)}); err != nil || n != 2 {
+		t.Errorf("forget deleted dir: %d, %v; want 2 files", n, err)
+	}
+	if n, err := ix.Forget([]string{dir}); err != nil || n != 0 {
+		t.Errorf("forget again: %d, %v", n, err)
+	}
+}

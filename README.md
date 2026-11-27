@@ -26,6 +26,7 @@ concord search quarterly revenue      # files containing every word
 concord search 'budg*'                # prefix match
 concord search -raw '"exact phrase" OR (alpha NOT beta)'   # FTS5 query syntax
 concord stats -failed                 # index size and files that could not be read
+concord forget ~/old-notes            # remove a folder from the index
 concord help search                   # full help for a command
 concord help formats                  # file types, and which external tools are installed
 ```
@@ -37,6 +38,13 @@ refreshed on different schedules (for example from cron). Files that still exist
 skipped on a run (hidden files without `-hidden`, files over `-max-size`, or anything in a
 directory that can't be read) keep what was indexed for them before. Interrupting a run
 with Ctrl-C keeps the work done so far and removes nothing.
+
+Files moved or renamed along with their folder keep their indexed text, so renaming a
+folder and indexing its new path does not extract (or OCR) everything again: a new file
+whose name, size and modification time match an indexed file that no longer exists is
+taken to be that file, wherever it was. If a folder moves outside the paths you index,
+or you stop wanting it searched, `concord forget <path>` removes it from the index
+whether or not it still exists.
 
 Words are stemmed (`jumping` finds `jumps`) and accents ignored (`cafe` finds `café`).
 File names are indexed too and weigh more than body text in ranking.
