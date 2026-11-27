@@ -29,7 +29,7 @@ func (x *extraction) mail(in *input, member string, depth int) {
 	}
 	m := &mailReader{x: x}
 	err = m.message(br, 0)
-	x.docs = append(x.docs, Doc{Member: member, Text: m.text.String(), Err: err})
+	x.add(Doc{Member: member, Text: m.text.String(), Err: err})
 	for _, a := range m.attachments {
 		x.extract(&input{name: a.name, data: a.data}, x.child(member, a.name), depth+1)
 	}

@@ -24,12 +24,17 @@ const (
 	maxInflate = 4 << 30 // bytes decompressed from one stream, including skipped members
 )
 
+// maxFileText caps the text of all documents in one file together, which is held in
+// memory until the file is indexed. A variable so tests can lower it.
+var maxFileText int64 = 1 << 30
+
 var (
 	errTooDeep = errors.New("archives nested too deeply; members not read")
 	errLimit   = fmt.Errorf("archive exceeds %d members or %d GiB; remaining members not read", maxMembers, maxTotal>>30)
 	errSkip    = errors.New("member too large")
 	errEntries = fmt.Errorf("archive lists more than %d entries; remaining entries not read", maxEntries)
 	errInflate = fmt.Errorf("decompressed content exceeds %d GiB; remaining content not read", maxInflate>>30)
+	errText    = errors.New("documents in this file exceed the limit on text in one file; the rest is not indexed")
 )
 
 // extraction collects the documents found in one file.
@@ -41,6 +46,26 @@ type extraction struct {
 	members int
 	entries int
 	bytes   int64
+	text    int64 // bytes of text in docs
+}
+
+// add appends a document, cutting its text to what is left of maxFileText.
+func (x *extraction) add(d Doc) {
+	d.Text = x.fit(d.Text, &d.Err)
+	x.docs = append(x.docs, d)
+}
+
+// fit returns text cut to what is left of maxFileText and counts it, setting *err to
+// errText if text was cut and *err is nil.
+func (x *extraction) fit(text string, err *error) string {
+	if room := max(maxFileText-x.text, 0); int64(len(text)) > room {
+		text = string(trimPartialRune([]byte(text[:room])))
+		if *err == nil {
+			*err = errText
+		}
+	}
+	x.text += int64(len(text))
+	return text
 }
 
 // extract adds the documents in in, which is found at member, to x.docs.
@@ -68,7 +93,7 @@ func (x *extraction) extract(in *input, member string, depth int) {
 		x.mail(in, member, depth)
 	default:
 		text, err := formats[kind].leaf(x.ctx, in, x.opt)
-		x.docs = append(x.docs, Doc{Member: member, Text: text, Err: err})
+		x.add(Doc{Member: member, Text: text, Err: err})
 	}
 }
 
@@ -113,12 +138,16 @@ type entry struct {
 }
 
 // archive adds a document for the container at member, whose text lists the names of
-// its entries, then the documents in each entry that next yields until io.EOF.
+// its entries (as many as fit in maxText), then the documents in each entry that next
+// yields until io.EOF.
 func (x *extraction) archive(member string, depth int, next func() (*entry, error)) {
 	x.docs = append(x.docs, Doc{Member: member})
 	self := len(x.docs) - 1
-	var names []string
-	defer func() { x.docs[self].Text = strings.Join(names, "\n") }()
+	var names strings.Builder
+	defer func() {
+		d := &x.docs[self]
+		d.Text = x.fit(names.String(), &d.Err)
+	}()
 	for {
 		if err := x.ctx.Err(); err != nil {
 			x.docs[self].Err = err
@@ -137,7 +166,12 @@ func (x *extraction) archive(member string, depth int, next func() (*entry, erro
 			return
 		}
 		e.name = strings.TrimPrefix(path.Clean("/"+e.name), "/") // "./a/../b" -> "b"
-		names = append(names, e.name)
+		if names.Len()+1+len(e.name) <= maxText {
+			if names.Len() > 0 {
+				names.WriteByte('\n')
+			}
+			names.WriteString(e.name)
+		}
 		if junk(e.name) || e.size > maxMember {
 			continue
 		}

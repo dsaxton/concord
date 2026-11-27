@@ -322,7 +322,8 @@ containers are followed (an attachment in an email in a zip). An archive's own
 text is the list of its file names, so files that cannot be read are still found
 by name. Hidden files and __MACOSX folders in archives are ignored. Limits per
 file: 5 levels of nesting, 10,000 members, 64 MiB per member, 1 GiB in total,
-100,000 entries listed, 4 GiB decompressed from one gzip or bzip2 stream.
+100,000 entries listed, 4 GiB decompressed from one gzip or bzip2 stream, 1 GiB
+of text from all its documents.
 
 File types are identified by content first, so misnamed files and files without
 an extension are handled. The extension decides only when the content does not,

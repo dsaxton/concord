@@ -276,3 +276,50 @@ func TestInflationLimits(t *testing.T) {
 		t.Errorf("over limit: err = %v", err)
 	}
 }
+
+func TestArchiveNamesCapped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("lists over 64 MiB of entry names")
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	long := strings.Repeat("n", 512<<10) // a PAX long name
+	for i := range 2 * maxText / len(long) {
+		if err := tw.WriteHeader(&tar.Header{Name: fmt.Sprintf("%s%d", long, i), Mode: 0o644, Format: tar.FormatPAX}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tw.Close()
+	zw.Close()
+	doc := Extract(context.Background(), write(t, "names.tar.gz", buf.String()), Options{})[0]
+	if doc.Err != nil {
+		t.Fatal(doc.Err)
+	}
+	if n := len(doc.Text); n > maxText || n < maxText-2*len(long) {
+		t.Errorf("listed %d bytes of names, want just under the cap of %d", n, maxText)
+	}
+}
+
+func TestFileTextLimit(t *testing.T) {
+	defer func(n int64) { maxFileText = n }(maxFileText)
+	maxFileText = 250
+	path := write(t, "docs.zip", zipBytes(t,
+		file{"a.txt", strings.Repeat("a", 100)},
+		file{"b.txt", strings.Repeat("b", 100)},
+		file{"c.txt", strings.Repeat("c", 100)}))
+	docs := Extract(context.Background(), path, Options{})
+	total := 0
+	for _, d := range docs {
+		total += len(d.Text)
+	}
+	if total > 250 {
+		t.Errorf("%d bytes of text from one file, want at most 250", total)
+	}
+	if !errors.Is(docs[3].Err, errText) || len(docs[3].Text) != 50 {
+		t.Errorf("c.txt: %d bytes, err %v; want 50 bytes and %v", len(docs[3].Text), docs[3].Err, errText)
+	}
+	if !errors.Is(docs[0].Err, errText) {
+		t.Errorf("zip err = %v, want %v for its names beyond the limit", docs[0].Err, errText)
+	}
+}
