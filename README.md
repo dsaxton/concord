@@ -1,0 +1,73 @@
+# concord
+
+A minimal full-text search CLI for local files.
+It extracts text from your documents into a SQLite FTS5 index and searches it with
+stemming, ranking and highlighted snippets.
+
+## Install
+
+```sh
+go install github.com/dsaxton/concord@latest
+```
+
+concord is pure Go (no cgo). PDF and legacy Office formats are read with
+standard external tools; install the ones you need:
+
+```sh
+sudo apt install poppler-utils antiword catdoc   # pdftotext, antiword, xls2csv + catppt
+```
+
+## Usage
+
+```sh
+concord index ~/Documents ~/notes     # index new/changed files, drop deleted ones
+concord search quarterly revenue      # files containing every word
+concord search 'budg*'                # prefix match
+concord search -raw '"exact phrase" OR (alpha NOT beta)'   # FTS5 query syntax
+concord stats -failed                 # index size and files that could not be read
+```
+
+Re-running `index` is incremental: only files whose size or modification time changed
+are re-extracted, and indexed files under the given paths that no longer exist are
+removed. Files outside the given paths are left alone, so different directories can be
+refreshed on different schedules (for example from cron).
+
+Words are stemmed (`jumping` finds `jumps`) and accents ignored (`cafe` finds `café`).
+File names are indexed too and weigh more than body text in ranking.
+
+The index is stored at `$CONCORD_DB`, defaulting to `$XDG_DATA_HOME/concord/index.db`
+(`~/.local/share/concord/index.db`); `-db` overrides both.
+
+### index flags
+
+| flag | default | meaning |
+| --- | --- | --- |
+| `-hidden` | off | include dot-files and dot-directories |
+| `-max-size` | 100 | skip files larger than this many MB (0: no limit) |
+| `-retry` | off | re-extract unchanged files that failed before, e.g. after installing `pdftotext` |
+| `-j` | CPUs | concurrent extractions |
+| `-v` | off | print each indexed file |
+
+## Formats
+
+| format | extensions | how |
+| --- | --- | --- |
+| Plain text, source code, CSV, JSON, … | any (content-sniffed) | built in; UTF-8, UTF-16 with BOM, Latin-1 |
+| HTML | `.html .htm .xhtml` | built in |
+| PDF | `.pdf` | `pdftotext` |
+| Word | `.docx .docm` | built in (body, headers, footers, notes) |
+| Excel | `.xlsx .xlsm` | built in (all sheets, one row per line) |
+| PowerPoint | `.pptx .pptm` | built in (slides and speaker notes) |
+| OpenDocument | `.odt .ods .odp` | built in |
+| EPUB | `.epub` | built in |
+| RTF | `.rtf` | built in |
+| Email | `.eml` | built in (headers, text and HTML parts, attached messages) |
+| Legacy Office | `.doc .xls .ppt` | `antiword`, `xls2csv`, `catppt` |
+
+Files with an unknown extension are indexed as text when their content looks like text.
+A file whose extraction fails is still findable by name; `stats -failed` lists the errors.
+
+## Not supported
+
+Symlinks are not followed. Archives (zip, tar) and mailboxes (mbox, Maildir) are not
+unpacked, images are not OCRed, and there is no GUI or filesystem watcher.
