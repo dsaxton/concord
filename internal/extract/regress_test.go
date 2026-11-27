@@ -78,6 +78,22 @@ func TestToolOutputCapped(t *testing.T) {
 	}
 }
 
+func TestToolSilentFailureReported(t *testing.T) {
+	fakeTool(t, "catppt", "echo \"$1 is not OLE file or Error\" >&2")
+	ppt := command("catppt")
+	if _, err := ppt(context.Background(), write(t, "x.ppt", "garbage")); err == nil || !strings.Contains(err.Error(), "not OLE file") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestToolWarningWithTextSucceeds(t *testing.T) {
+	fakeTool(t, "catppt", "echo 'slide text'; echo 'warning: odd record' >&2")
+	ppt := command("catppt")
+	if got, err := ppt(context.Background(), write(t, "x.ppt", "x")); err != nil || !strings.Contains(got, "slide text") {
+		t.Errorf("got %q, err = %v", got, err)
+	}
+}
+
 func TestToolErrorReported(t *testing.T) {
 	fakeTool(t, "pdftotext", "echo 'Syntax Error: broken xref' >&2; exit 1")
 	if _, err := PDF(context.Background(), write(t, "x.pdf", "%PDF-1.4\n")); err == nil || !strings.Contains(err.Error(), "broken xref") {

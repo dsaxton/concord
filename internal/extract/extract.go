@@ -140,7 +140,8 @@ func run(ctx context.Context, name string, args ...string) (string, error) {
 	switch {
 	case stdout.n == 0:
 		return decode(trimPartialRune(out.Bytes())), nil
-	case err != nil && stderr.Len() > 0:
+	case (err != nil || out.Len() == 0) && stderr.Len() > 0:
+		// Some tools (catppt, xls2csv) report unreadable files only on stderr and exit 0.
 		return "", fmt.Errorf("%s: %s", name, strings.TrimSpace(stderr.String()))
 	case err != nil:
 		return "", fmt.Errorf("%s: %w", name, err)
