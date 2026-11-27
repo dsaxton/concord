@@ -6,132 +6,412 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 
 	"github.com/dsaxton/concord/internal/index"
 )
 
-const usage = `usage: concord [-db path] <command> [flags] [args]
+// command is a concord subcommand.
+type command struct {
+	name    string
+	args    string // argument synopsis after the flags
+	summary string
+	help    string // shown after the usage line, before the flags
+	after   string // shown after the flags
+	flags   func(fs *flag.FlagSet) func(fs *flag.FlagSet, db string) error
+}
 
-commands:
-  index [-hidden] [-max-size MB] [-retry] [-j N] [-v] path...
-        index new and changed files under each path and drop deleted ones
-  search [-n N] [-raw] query...
-        list files matching every word of query (-raw: FTS5 query syntax)
-  stats [-failed]
-        count indexed files (-failed: list files whose text could not be extracted)
+var commands = []*command{indexCmd, searchCmd, statsCmd}
 
-The index lives at $CONCORD_DB, or $XDG_DATA_HOME/concord/index.db.
+const mainHelp = `concord indexes the text of local documents so they can be searched quickly.
+
+Usage:
+  concord [-db path] <command> [flags] [args]
+
+Commands:
+%s  help      show help for a command or topic
+  version   print the version
+
+Topics:
+  formats   supported file types and the external tools they need
+
+Examples:
+  concord index ~/Documents ~/notes       build or refresh the index
+  concord search quarterly revenue        files containing both words
+  concord search 'budg*'                  words starting with "budg"
+  concord search -raw '"exact phrase"'    FTS5 query syntax
+  concord stats -failed                   files whose text could not be read
+
+Global flags:
+  -db path    index database (default %s)
+              $CONCORD_DB sets the default; otherwise $XDG_DATA_HOME/concord/index.db
+  -version    print the version
+
+Run 'concord help <command>' for details on a command.
+`
+
+var indexCmd = &command{
+	name:    "index",
+	args:    "path...",
+	summary: "add new and changed files under one or more paths",
+	help: `Index the documents under each path. A path may be a file or a directory, which
+is searched recursively.
+
+The first run extracts the text of every supported file. Later runs are
+incremental:
+  - files whose size or modification time changed are extracted again
+  - indexed files under the given paths that no longer exist are removed
+  - indexed files outside the given paths are left alone, so different paths
+    can be refreshed on different schedules
+  - files skipped on this run (hidden, larger than -max-size, or in a directory
+    that cannot be read) keep what was indexed for them before
+
+File types are identified by content, not only by extension; see
+'concord help formats'. A file whose text cannot be extracted is still found by
+its name, and is not retried until it changes or -retry is given (for example
+after installing a missing tool). 'concord stats -failed' lists such files.
+
+Symbolic links are not followed. Ctrl-C stops the run, keeping the files indexed
+so far and removing nothing.
+`,
+	after: `Examples:
+  concord index ~/Documents
+  concord index -hidden -max-size 500 ~/notes
+  concord index -retry ~/Documents        after installing pdftotext
+`,
+	flags: func(fs *flag.FlagSet) func(*flag.FlagSet, string) error {
+		hidden := fs.Bool("hidden", false, "include hidden (dot) files and directories")
+		maxMB := fs.Int64("max-size", 100, "skip files larger than this many `MB`; 0 means no limit")
+		retry := fs.Bool("retry", false, "extract again unchanged files that failed before")
+		workers := fs.Int("j", 0, "extract `N` files at a time (default one per CPU)")
+		verbose := fs.Bool("v", false, "print each file as it is indexed")
+		return func(fs *flag.FlagSet, db string) error {
+			if fs.NArg() == 0 {
+				return usageError("no paths given")
+			}
+			ix, err := index.Open(db)
+			if err != nil {
+				return err
+			}
+			defer ix.Close()
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+			defer stop()
+			res, err := ix.Update(ctx, fs.Args(), index.Options{
+				Hidden:  *hidden,
+				MaxSize: *maxMB << 20,
+				Retry:   *retry,
+				Workers: *workers,
+				Log:     os.Stderr,
+				Verbose: *verbose,
+			})
+			fmt.Printf("%d indexed, %d unchanged, %d removed, %d failed\n",
+				res.Indexed, res.Unchanged, res.Removed, res.Failed)
+			return err
+		}
+	},
+}
+
+var searchCmd = &command{
+	name:    "search",
+	args:    "query...",
+	summary: "list indexed files matching a query",
+	help: `Print the files matching the query, best match first, each followed by a snippet
+of text around the matched words. Matches are highlighted when the output is a
+terminal.
+
+Queries:
+  quarterly revenue     files containing both words, anywhere in the file
+  budg*                 words starting with "budg"
+
+Case and accents are ignored, and words match other forms of the same word:
+"running" finds "run" and "runs". Punctuation separates words, so "e-mail"
+matches "e" followed by "mail". File names are searched too, and a match in the
+name ranks above a match in the text.
+
+With -raw, the query uses SQLite FTS5 syntax. Quote it for your shell:
+  "exact phrase"          the words next to each other, in order
+  alpha OR beta           either word
+  alpha NOT beta          the first word but not the second
+  NEAR(alpha beta, 5)     both words within 5 words of each other
+  name:report             only in file names (body:report for only the text)
+  (alpha OR beta) AND x   grouping; AND is implied only between plain words
+  budg*                   prefix match
+`,
+	after: `Examples:
+  concord search invoice 2024
+  concord search -n 5 'kube*'
+  concord search -raw '"annual report" NOT draft'
+`,
+	flags: func(fs *flag.FlagSet) func(*flag.FlagSet, string) error {
+		limit := fs.Int("n", 20, "show at most `N` results")
+		raw := fs.Bool("raw", false, "read the query as SQLite FTS5 query syntax")
+		return func(fs *flag.FlagSet, db string) error {
+			q := strings.Join(fs.Args(), " ")
+			if !*raw {
+				q = index.Query(q)
+			}
+			if strings.TrimSpace(q) == "" {
+				return usageError("no query given")
+			}
+			if *limit < 1 {
+				return usageError("-n must be at least 1")
+			}
+			ix, err := index.Open(db)
+			if err != nil {
+				return err
+			}
+			defer ix.Close()
+			open, close := "", ""
+			if isTerminal(os.Stdout) {
+				open, close = "\x1b[1m", "\x1b[0m"
+			}
+			hits, err := ix.Search(q, *limit, open, close)
+			if err != nil {
+				if *raw {
+					msg := strings.TrimPrefix(err.Error(), "SQL logic error: ")
+					return fmt.Errorf("invalid query: %s\nSee 'concord help search' for the query syntax.", msg)
+				}
+				return err
+			}
+			for _, h := range hits {
+				fmt.Println(h.Path)
+				if s := strings.Join(strings.Fields(h.Snippet), " "); s != "" {
+					fmt.Println("    " + s)
+				}
+			}
+			return nil
+		}
+	},
+}
+
+var statsCmd = &command{
+	name:    "stats",
+	summary: "show the index location and size, and files that could not be read",
+	help: `Print the path of the index database, how many files it holds, and how many of
+those could not have their text extracted. Such files are still found by name.
+`,
+	after: `A failure caused by a missing tool (for example "pdftotext is not installed")
+is fixed by installing it and running 'concord index -retry'.
+`,
+	flags: func(fs *flag.FlagSet) func(*flag.FlagSet, string) error {
+		failed := fs.Bool("failed", false, "also list each failed file with its error")
+		return func(fs *flag.FlagSet, db string) error {
+			if fs.NArg() > 0 {
+				return usageError("unexpected arguments: " + strings.Join(fs.Args(), " "))
+			}
+			ix, err := index.Open(db)
+			if err != nil {
+				return err
+			}
+			defer ix.Close()
+			docs, failures, err := ix.Stats()
+			if err != nil {
+				return err
+			}
+			fmt.Printf("%s\n%d files indexed, %d failed\n", db, docs, len(failures))
+			if *failed {
+				for _, f := range failures {
+					fmt.Printf("%s: %s\n", f.Path, f.Error)
+				}
+			}
+			return nil
+		}
+	},
+}
+
+// tools are the external programs some formats need, with the package providing them.
+var tools = []struct{ name, formats, pkg string }{
+	{"pdftotext", "PDF", "poppler-utils"},
+	{"antiword", "Word 97-2003 (.doc)", "antiword"},
+	{"xls2csv", "Excel 97-2003 (.xls)", "catdoc"},
+	{"catppt", "PowerPoint 97-2003 (.ppt)", "catdoc"},
+}
+
+const formatsHelp = `Supported formats:
+  Plain text      any text file: notes, source code, CSV, JSON, logs, ...
+                  (UTF-8, UTF-16 with a byte order mark, or Latin-1)
+  HTML            .html .htm .xhtml
+  Word            .docx .docm      body, headers, footers, footnotes
+  Excel           .xlsx .xlsm      every sheet, one row per line
+  PowerPoint      .pptx .pptm      slides and speaker notes
+  OpenDocument    .odt .ods .odp
+  EPUB            .epub
+  RTF             .rtf
+  Email           .eml and extensionless messages (Maildir); text and HTML
+                  parts and attached messages, not other attachments
+  PDF             .pdf             needs pdftotext
+  Legacy Office   .doc .xls .ppt   need antiword, xls2csv, catppt
+
+File types are identified by content first, so misnamed files and files without
+an extension are handled. The extension decides only when the content does not,
+and a binary file is never read as text because of its extension. Files that
+match no format are indexed as plain text if they look like text and skipped
+otherwise. Archives (zip, tar), mailboxes (mbox) and images are not supported.
+At most 64 MiB of text is indexed per file.
+
+External tools:
 `
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "concord:", err)
-		os.Exit(1)
+	os.Exit(run(os.Args[1:]))
+}
+
+// usageError is a mistake in how a command was invoked.
+type usageError string
+
+func (e usageError) Error() string { return string(e) }
+
+func run(args []string) int {
+	global := flag.NewFlagSet("concord", flag.ContinueOnError)
+	global.SetOutput(io.Discard)
+	db := global.String("db", defaultDB(), "")
+	version := global.Bool("version", false, "")
+	if err := global.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printMain(os.Stdout, *db)
+			return 0
+		}
+		return fail("", err)
+	}
+	if *version {
+		printVersion()
+		return 0
+	}
+	if global.NArg() == 0 {
+		printMain(os.Stderr, *db)
+		return 2
+	}
+	name, args := global.Arg(0), global.Args()[1:]
+	switch name {
+	case "help":
+		return help(args, *db)
+	case "version":
+		printVersion()
+		return 0
+	}
+	cmd := find(name)
+	if cmd == nil {
+		return fail("", fmt.Errorf("unknown command %q", name))
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	runCmd := cmd.flags(fs)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printCommand(os.Stdout, cmd)
+			return 0
+		}
+		return fail(name, usageError(err.Error()))
+	}
+	if err := runCmd(fs, *db); err != nil {
+		return fail(name, err)
+	}
+	return 0
+}
+
+// fail reports err for the named command and returns the exit status: 2 for usage
+// mistakes, which also point to the relevant help, and 1 otherwise.
+func fail(name string, err error) int {
+	prefix := "concord"
+	if name != "" {
+		prefix += " " + name
+	}
+	fmt.Fprintf(os.Stderr, "%s: %v\n", prefix, err)
+	var ue usageError
+	if name == "" || errors.As(err, &ue) {
+		topic := strings.Replace(prefix, "concord", "concord help", 1)
+		if name == "help" {
+			topic = "concord help"
+		}
+		fmt.Fprintf(os.Stderr, "Run '%s' for usage.\n", topic)
+		return 2
+	}
+	return 1
+}
+
+func help(args []string, db string) int {
+	if len(args) == 0 {
+		printMain(os.Stdout, db)
+		return 0
+	}
+	if len(args) > 1 {
+		return fail("help", usageError("expected one command or topic"))
+	}
+	switch args[0] {
+	case "formats":
+		printFormats(os.Stdout)
+		return 0
+	case "help":
+		printMain(os.Stdout, db)
+		return 0
+	case "version":
+		fmt.Println("Usage: concord version\n\nPrint the version of concord.")
+		return 0
+	}
+	cmd := find(args[0])
+	if cmd == nil {
+		return fail("help", usageError(fmt.Sprintf("unknown command or topic %q", args[0])))
+	}
+	printCommand(os.Stdout, cmd)
+	return 0
+}
+
+func find(name string) *command {
+	for _, c := range commands {
+		if c.name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func printMain(w io.Writer, db string) {
+	var list strings.Builder
+	for _, c := range commands {
+		fmt.Fprintf(&list, "  %-9s %s\n", c.name, c.summary)
+	}
+	fmt.Fprintf(w, mainHelp, list.String(), db)
+}
+
+func printCommand(w io.Writer, cmd *command) {
+	synopsis := "concord [-db path] " + cmd.name + " [flags]"
+	if cmd.args != "" {
+		synopsis += " " + cmd.args
+	}
+	fmt.Fprintf(w, "Usage: %s\n\n%s\nFlags:\n", synopsis, cmd.help)
+	fs := flag.NewFlagSet(cmd.name, flag.ContinueOnError)
+	cmd.flags(fs)
+	fs.SetOutput(w)
+	fs.PrintDefaults()
+	fmt.Fprintln(w, "  -db path\n    \tindex database (see 'concord help')")
+	if cmd.after != "" {
+		fmt.Fprintf(w, "\n%s", cmd.after)
 	}
 }
 
-func run(args []string) error {
-	global := flag.NewFlagSet("concord", flag.ExitOnError)
-	global.Usage = func() { fmt.Fprint(os.Stderr, usage) }
-	dbPath := global.String("db", defaultDB(), "index database")
-	global.Parse(args)
-	if global.NArg() == 0 {
-		global.Usage()
-		os.Exit(2)
+func printFormats(w io.Writer) {
+	fmt.Fprint(w, formatsHelp)
+	for _, t := range tools {
+		status := "installed"
+		if _, err := exec.LookPath(t.name); err != nil {
+			status = "not found; install the " + t.pkg + " package"
+		}
+		fmt.Fprintf(w, "  %-10s %-26s %s\n", t.name, t.formats, status)
 	}
-	cmd, args := global.Arg(0), global.Args()[1:]
-	fs := flag.NewFlagSet("concord "+cmd, flag.ExitOnError)
-	fs.Usage = global.Usage
+}
 
-	switch cmd {
-	case "index":
-		hidden := fs.Bool("hidden", false, "index hidden files and directories")
-		maxMB := fs.Int64("max-size", 100, "skip files larger than this many MB (0: no limit)")
-		retry := fs.Bool("retry", false, "retry files whose extraction failed")
-		workers := fs.Int("j", 0, "concurrent extractions (default: one per CPU)")
-		verbose := fs.Bool("v", false, "print each file as it is indexed")
-		fs.Parse(args)
-		if fs.NArg() == 0 {
-			return errors.New("index: no paths given")
-		}
-		ix, err := index.Open(*dbPath)
-		if err != nil {
-			return err
-		}
-		defer ix.Close()
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		res, err := ix.Update(ctx, fs.Args(), index.Options{
-			Hidden:  *hidden,
-			MaxSize: *maxMB << 20,
-			Retry:   *retry,
-			Workers: *workers,
-			Log:     os.Stderr,
-			Verbose: *verbose,
-		})
-		fmt.Printf("%d indexed, %d unchanged, %d removed, %d failed\n",
-			res.Indexed, res.Unchanged, res.Removed, res.Failed)
-		return err
-
-	case "search":
-		limit := fs.Int("n", 20, "maximum number of results")
-		raw := fs.Bool("raw", false, "treat the query as FTS5 query syntax")
-		fs.Parse(args)
-		q := strings.Join(fs.Args(), " ")
-		if !*raw {
-			q = index.Query(q)
-		}
-		if q == "" {
-			return errors.New("search: empty query")
-		}
-		ix, err := index.Open(*dbPath)
-		if err != nil {
-			return err
-		}
-		defer ix.Close()
-		open, close := "", ""
-		if isTerminal(os.Stdout) {
-			open, close = "\x1b[1m", "\x1b[0m"
-		}
-		hits, err := ix.Search(q, *limit, open, close)
-		if err != nil {
-			return err
-		}
-		for _, h := range hits {
-			fmt.Println(h.Path)
-			if s := strings.Join(strings.Fields(h.Snippet), " "); s != "" {
-				fmt.Println("    " + s)
-			}
-		}
-		return nil
-
-	case "stats":
-		failed := fs.Bool("failed", false, "list files whose extraction failed")
-		fs.Parse(args)
-		ix, err := index.Open(*dbPath)
-		if err != nil {
-			return err
-		}
-		defer ix.Close()
-		docs, failures, err := ix.Stats()
-		if err != nil {
-			return err
-		}
-		fmt.Printf("%s\n%d files indexed, %d failed\n", *dbPath, docs, len(failures))
-		if *failed {
-			for _, f := range failures {
-				fmt.Printf("%s: %s\n", f.Path, f.Error)
-			}
-		}
-		return nil
+func printVersion() {
+	v := "(devel)"
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
+		v = bi.Main.Version
 	}
-	global.Usage()
-	os.Exit(2)
-	return nil
+	fmt.Println("concord", v)
 }
 
 func defaultDB() string {

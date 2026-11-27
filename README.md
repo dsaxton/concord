@@ -25,6 +25,8 @@ concord search quarterly revenue      # files containing every word
 concord search 'budg*'                # prefix match
 concord search -raw '"exact phrase" OR (alpha NOT beta)'   # FTS5 query syntax
 concord stats -failed                 # index size and files that could not be read
+concord help search                   # full help for a command
+concord help formats                  # file types, and which external tools are installed
 ```
 
 Re-running `index` is incremental: only files whose size or modification time changed
